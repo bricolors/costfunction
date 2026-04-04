@@ -1,0 +1,467 @@
+1. 화면 밝기 값 레시피 주고 적용되는지 체크
+ -> 밝기 값만 아니라 adjustcolor 속성중에서 brightness 뿐만아니라, gamma, contrast값도 조절하고싶어 
+adjustcolors 속성들 리스트업 해보니         img.adjustColor(resized, brightness: 20, gamma: 0.38, contrast: 110);
+인데 각각  설명해줘 
+
+
+기본값:
+ image = img.adjustColor(
+      resized,
+      brightness: 10,
+      gamma: 0.38,
+      contrast: 110,
+      exposure: 0.3,
+      whites: -10,
+    );
+
+어두운 배경( 스타일 2)
+ image = img.adjustColor(
+      resized,
+      brightness: 10,
+      gamma: 0.38,
+      contrast: 110,
+      exposure: 0.15,
+      whites: -10,
+      blacks: 5,
+    );
+
+밝은 배경 (스타일 1)
+image = img.adjustColor(
+      resized,
+      brightness: 10,
+      gamma: 0.38,
+      contrast: 110,
+      exposure: 0.3,
+    );
+
+2,3 이미지 첨부 카츠네지로 png 파일 확인해보고, jpeg 파일 어떻게할지 고민
+
+4. 템플릿 ui 적용
+
+5. 템플릿 적용   
+-======================================
+
+카츠네지로 값 
+: 
+image =
+        img.adjustColor(resized, brightness: 20, gamma: 0.38, contrast: 110);
+
+레시피개발 필요 
+창문에 햇빛을 바라보고있을때 
+창문에 햇빛이 배경일때  
+
+================
+
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:camera/camera.dart';
+import 'package:flutter/services.dart';
+import 'package:image/image.dart' as img; // image 패키지 import 유지
+import 'package:esc_pos_utils/esc_pos_utils.dart';
+import 'package:blue_thermal_printer/blue_thermal_printer.dart';
+// import 'package:intl/intl.dart'; // 날짜 포맷용
+
+class CameraScreen extends StatefulWidget {
+  final CameraDescription camera;
+  final BlueThermalPrinter printer; // 생성자로 전달받은 프린터 인스턴스
+  final BluetoothDevice connectedDevice; //테스트 ? 추가
+
+  const CameraScreen({
+    super.key,
+    required this.camera,
+    required this.printer,
+    required this.connectedDevice, // 테스트시 required 추가
+  });
+
+  @override
+  _CameraScreenState createState() => _CameraScreenState();
+}
+
+class _CameraScreenState extends State<CameraScreen> {
+  late CameraController _controller;
+  late Future<void> _initializeControllerFuture;
+  bool _isProcessing = false; // 사진 처리 및 인쇄 통합 상태
+  int? _countdown; // ✅ 카운트다운 상태
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = CameraController(
+      widget.camera,
+      ResolutionPreset.max,
+      imageFormatGroup: ImageFormatGroup.jpeg,
+      enableAudio: false,
+    );
+
+    _initializeControllerFuture = _controller.initialize().catchError((e) {
+      print("카메라 초기화 실패: $e");
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _showErrorDialog("카메라를 시작할 수 없습니다.\n앱 권한을 확인하거나 앱을 재시작해주세요.");
+        }
+      });
+      return Future.error(e);
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  // ✅ 카운트다운 함수 추가
+  Future<void> _startCountdownAndCapture() async {
+    if (_isProcessing) {
+      print("[WARN] 이미 처리 중입니다.");
+      return;
+    }
+
+    for (int i = 3; i >= 1; i--) {
+      setState(() => _countdown = i);
+      await Future.delayed(Duration(seconds: 1));
+    }
+
+    setState(() => _countdown = null);
+    await captureAndPrint();
+  }
+
+  Future<img.Image> convertJpegTo1Bit(Uint8List jpegData) async {
+    img.Image? image = img.decodeImage(jpegData);
+    if (image == null) throw Exception("이미지 디코딩 실패");
+
+    // (회전 먼저)
+    //img.Image rotatedImage = img.copyRotate(image, 0);
+
+    // (중앙 crop 720x720)
+    int cropWidth = 720;
+    int cropHeight = 720;
+    int startX = (image.width - cropWidth) ~/ 2;
+    int startY = (image.height - cropHeight) ~/ 2;
+
+    img.Image cropped =
+        img.copyCrop(image, startX, startY, cropWidth, cropHeight);
+
+    // (576x576 리사이즈)
+    img.Image resized = img.copyResize(
+      cropped,
+      width: 576,
+      height: 576,
+      //interpolation: img.Interpolation.nearest,
+    );
+
+    image = img.adjustColor(
+      resized,
+      brightness: 10,
+      gamma: 0.38,
+      contrast: 110,
+      exposure: 0.1,
+    );
+
+    // (디더링 적용 - JJN 방식)
+    img.Image grayscaleImage = img.grayscale(resized);
+
+    for (int y = 0; y < grayscaleImage.height; y++) {
+      for (int x = 0; x < grayscaleImage.width; x++) {
+        int oldPixel = img.getLuminance(grayscaleImage.getPixel(x, y));
+        int newPixel = oldPixel < 128 ? 0 : 255;
+        int error = oldPixel - newPixel;
+
+        grayscaleImage.setPixel(
+            x, y, img.getColor(newPixel, newPixel, newPixel));
+
+        // JJN 오차 확산
+        _spreadError(grayscaleImage, x + 1, y, error * 7 / 48);
+        _spreadError(grayscaleImage, x + 2, y, error * 5 / 48);
+
+        _spreadError(grayscaleImage, x - 2, y + 1, error * 3 / 48);
+        _spreadError(grayscaleImage, x - 1, y + 1, error * 5 / 48);
+        _spreadError(grayscaleImage, x, y + 1, error * 7 / 48);
+        _spreadError(grayscaleImage, x + 1, y + 1, error * 5 / 48);
+        _spreadError(grayscaleImage, x + 2, y + 1, error * 3 / 48);
+
+        _spreadError(grayscaleImage, x - 2, y + 2, error * 1 / 48);
+        _spreadError(grayscaleImage, x - 1, y + 2, error * 3 / 48);
+        _spreadError(grayscaleImage, x, y + 2, error * 5 / 48);
+        _spreadError(grayscaleImage, x + 1, y + 2, error * 3 / 48);
+        _spreadError(grayscaleImage, x + 2, y + 2, error * 1 / 48);
+      }
+    }
+
+    return grayscaleImage;
+  }
+
+  void _spreadError(img.Image image, int x, int y, double error) {
+    if (x >= 0 && x < image.width && y >= 0 && y < image.height) {
+      int pixel = image.getPixel(x, y);
+      int lum = img.getLuminance(pixel);
+      lum = (lum + error).clamp(0, 255).toInt();
+      image.setPixel(x, y, img.getColor(lum, lum, lum));
+    }
+  }
+
+  Future<void> printImage(img.Image image) async {
+    bool? isConnected = await widget.printer.isConnected;
+    if (!(isConnected ?? false)) {
+      _showErrorDialog("프린터 연결이 끊어졌습니다.");
+      return;
+    }
+
+    final profile = await CapabilityProfile.load();
+    final generator = Generator(PaperSize.mm80, profile);
+
+    // ✅ 1. 사진 회전
+    img.Image rotatedImage = img.copyRotate(image, 270);
+
+    // ✅ 2. 중앙 crop (720x720)
+    int cropWidth = 720;
+    int cropHeight = 720;
+
+    int startX = (rotatedImage.width - cropWidth) ~/ 2;
+    int startY = (rotatedImage.height - cropHeight) ~/ 2;
+
+    img.Image cropped =
+        img.copyCrop(rotatedImage, startX, startY, cropWidth, cropHeight);
+
+    // ✅ 3. 사진 출력
+    final List<int> ticketData = generator.imageRaster(cropped);
+    widget.printer.writeBytes(Uint8List.fromList(ticketData));
+
+    // ✅ 4. 사진 출력 후 줄바꿈
+    for (int i = 0; i < 1; i++) {
+      widget.printer.writeBytes(Uint8List.fromList([0x0A]));
+    }
+
+    // ✅ 5. 로고 출력 (그냥 가운데)
+    try {
+      ByteData logoData = await rootBundle.load('assets/logo.png');
+      List<int> logoBytes = logoData.buffer.asUint8List();
+      img.Image? logoImage = img.decodeImage(logoBytes);
+
+      if (logoImage != null) {
+        // 로고 리사이즈 (필요하면 조정)
+        logoImage = img.copyResize(logoImage, width: 240, height: 60);
+        // ✅ 추가: 흑백 반전
+        //logoImage = img.invert(logoImage);
+
+        final List<int> logoDataRaster = generator.imageRaster(logoImage);
+        widget.printer.writeBytes(Uint8List.fromList(logoDataRaster));
+      }
+    } catch (e) {
+      print('로고 출력 실패: $e');
+    }
+
+    // ✅ 6. 마무리 줄바꿈 + 컷팅
+    for (int i = 0; i < 5; i++) {
+      widget.printer.writeBytes(Uint8List.fromList([0x0A]));
+    }
+    widget.printer.writeBytes(Uint8List.fromList([0x1D, 0x56, 0x00])); // 컷팅
+  }
+
+  Future<void> captureAndPrint() async {
+    if (_isProcessing) return;
+
+    setState(() => _isProcessing = true);
+    print("[DEBUG] captureAndPrint 시작");
+
+    try {
+      await _initializeControllerFuture;
+      final XFile file = await _controller.takePicture();
+      final Uint8List jpegData = await file.readAsBytes();
+      final img.Image bwImage = await convertJpegTo1Bit(jpegData);
+      await printImage(bwImage);
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text("사진 인쇄 완료"), duration: Duration(seconds: 2)),
+        );
+      }
+
+      try {
+        final Directory publicDir =
+            Directory('/storage/emulated/0/Pictures/MyApp');
+        if (!publicDir.existsSync()) publicDir.createSync(recursive: true);
+        final String publicFileName =
+            '${DateTime.now().millisecondsSinceEpoch}.jpg';
+        final File publicFile = File('${publicDir.path}/$publicFileName');
+        await publicFile.writeAsBytes(jpegData);
+        print(' 공용 디렉토리에 저장 완료: ${publicFile.path}');
+      } catch (e) {
+        print(' 공용 디렉토리 저장 실패: $e');
+      }
+    } catch (e) {
+      _showErrorDialog("사진 촬영 또는 인쇄 중 오류가 발생했습니다.\n$e");
+    } finally {
+      if (mounted) setState(() => _isProcessing = false);
+    }
+  }
+
+  void _showErrorDialog(String message) {
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text("오류"),
+        content: Text(message),
+        actions: [
+          TextButton(
+            child: Text("확인"),
+            onPressed: () => Navigator.of(context).pop(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.white,
+      body: FutureBuilder<void>(
+        future: _initializeControllerFuture,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.done) {
+            return Stack(
+              children: [
+                // 1. 카메라 프리뷰 (가운데 정렬, 양쪽에 24px 흰색 여백 고려)
+                Positioned(
+                  left: 65,
+                  top: 27,
+                  child: SizedBox(
+                    width: 1202,
+                    height: 656,
+                    child: ClipRect(
+                      child: RotatedBox(
+                        quarterTurns: 1,
+                        child: CameraPreview(_controller),
+                      ),
+                    ),
+                  ),
+                ),
+
+                // 2. 왼쪽 흰색 여백 (24px)
+                Positioned(
+                  left: 290,
+                  top: 0,
+                  bottom: 0,
+                  width: 36,
+                  child: Container(color: Colors.white),
+                ),
+
+                // 3. 오른쪽 흰색 여백 (24px)
+                Positioned(
+                  right: 290,
+                  top: 0,
+                  bottom: 0,
+                  width: 36,
+                  child: Container(color: Colors.white),
+                ),
+
+                // 4. 왼쪽 검정 배경 + 로고
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  bottom: 0,
+                  width: 290,
+                  child: Container(
+                    color: const Color(0xFF191919),
+                    child: Center(
+                      child: Image.asset(
+                        'assets/logoframe.jpg',
+                        width: 160,
+                        fit: BoxFit.contain,
+                      ),
+                    ),
+                  ),
+                ),
+
+                // 5. 오른쪽 검정 배경 + 버튼
+                Positioned(
+                  right: 0,
+                  top: 0,
+                  bottom: 0,
+                  width: 290,
+                  child: Container(
+                    color: const Color(0xFF191919),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        ElevatedButton(
+                          onPressed:
+                              _isProcessing ? null : _startCountdownAndCapture,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor:
+                                const Color.fromARGB(255, 34, 34, 34),
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 37, vertical: 22),
+                            textStyle: const TextStyle(
+                                fontSize: 32, fontWeight: FontWeight.bold),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                          ),
+                          child: _isProcessing
+                              ? const SizedBox(
+                                  width: 24,
+                                  height: 24,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 3,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : const Text('GET\nPHOTO!',
+                                  textAlign: TextAlign.center),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+
+                // 6. 하단 중앙 로고 (프리뷰 아래)
+                Align(
+                  alignment: Alignment.bottomCenter,
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 20),
+                    child: Image.asset(
+                      'assets/logo.png',
+                      width: 180,
+                      fit: BoxFit.contain,
+                    ),
+                  ),
+                ),
+
+                // 7. 카운트다운 숫자
+                if (_countdown != null)
+                  Center(
+                    child: Text(
+                      '$_countdown',
+                      style: const TextStyle(
+                        fontSize: 100,
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                        shadows: [
+                          Shadow(
+                            blurRadius: 10,
+                            color: Colors.black,
+                            offset: Offset(2, 2),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          } else if (snapshot.hasError) {
+            return Center(
+              child: Text("카메라 오류: ${snapshot.error}",
+                  style: TextStyle(color: Colors.red)),
+            );
+          } else {
+            return const Center(child: CircularProgressIndicator());
+          }
+        },
+      ),
+    );
+  }
+}
