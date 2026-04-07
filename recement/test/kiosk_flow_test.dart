@@ -1,16 +1,20 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:recement/main.dart';
 import 'package:recement/screen/printer_screen.dart';
 
 void main() {
   testWidgets('Kiosk Flow Navigation and Timer Test', (WidgetTester tester) async {
-    // 0. 전역 cameras 변수 강제 초기화 (테스트용)
+    // 0. Mock 초기화 (SharedPreferences 등)
+    SharedPreferences.setMockInitialValues({});
     cameras = []; 
 
     // 1. 앱 실행
     await tester.pumpWidget(const MyApp(isLoggedIn: true));
-    await tester.pump(const Duration(milliseconds: 500));
+    
+    // 설정값 로드 및 화면 전환 대기
+    await tester.pumpAndSettle();
 
     // 2. PrinterScreen이 렌더링되는지 확인
     expect(find.byType(PrinterScreen), findsOneWidget);

@@ -6,12 +6,7 @@ import 'package:flutter/material.dart'; // 역할: Flutter UI 기본 위젯/테�
 import 'package:shared_preferences/shared_preferences.dart'; // 역할: 로컬에 로그인 여부/설정값 저장/로드
 
 import 'package:camera/camera.dart'; // 역할: 사용 가능한 카메라 목록을 가져오고(CameraDescription) 전달
-import 'package:flutter/foundation.dart'; // 역할: kDebugMode로 디버그/릴리즈 분기
-
 import 'package:firebase_core/firebase_core.dart'; // 역할: Firebase 초기화
-import 'package:firebase_auth/firebase_auth.dart'; // 역할: 익명 로그인(규칙에서 auth 요구할 수 있어 안전장치)
-import 'package:firebase_app_check/firebase_app_check.dart'; // 역할: AppCheck 활성화(디버그/릴리즈 프로바이더 분기)
-
 import 'firebase_options.dart'; // 역할: 플랫폼별 Firebase 옵션(FlutterFire CLI가 생성)
 
 import 'screen/login_screen.dart'; // 역할: 로그인 화면

@@ -1,5 +1,4 @@
 import 'package:image/image.dart' as img;
-import 'dart:io';
 
 void main() {
   final image = img.Image(width: 10, height: 10);

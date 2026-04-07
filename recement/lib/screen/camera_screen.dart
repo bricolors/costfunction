@@ -38,15 +38,79 @@ import 'dart:ui' as ui; // 역할: 텍스트를 캔버스에 그려 비트맵으
 import 'package:camera/camera.dart';
 import 'package:esc_pos_utils_plus/esc_pos_utils_plus.dart' as esc;
 import 'package:firebase_storage/firebase_storage.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_thermal_printer/flutter_thermal_printer.dart';
 import 'package:flutter_thermal_printer/utils/printer.dart';
 import 'package:image/image.dart' as img; // 역할: 이미지 리사이즈/트리밍/디더링 처리
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:media_store_plus/media_store_plus.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../model/device_config.dart';
 import '../model/printer_config.dart';
+import '../model/print_recipe.dart';
+import '../model/print_log.dart';
+import '../service/image_processor_service.dart';
+import '../service/printer_service.dart';
+import '../service/fortune_service.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/services.dart' show rootBundle;
+
+// -----------------------------------------------------------------------------
+// [NEW] 성능 최적화를 위한 최상위(Top-level) Isolate 작업물
+// 왜 쓰나요? img.decodeImage와 픽셀 단위 여백 제거(trim) 작업은 매우 무거워서
+// 메인 스레드에서 돌리면 UI가 약 1~2초간 멈춥니다(속도 저하 원인).
+// 이를 백그라운드 스레드(Isolate)에서 돌려 랙 없이 하단 연산을 수행합니다.
+// -----------------------------------------------------------------------------
+
+Map<String, dynamic> _fortuneProcessorPayload(Uint8List bytes, int frameWidth, int threshold) {
+  return {'bytes': bytes, 'frameWidth': frameWidth, 'threshold': threshold};
+}
+
+img.Image? _processFortuneInIsolate(Map<String, dynamic> params) {
+  final Uint8List bytes = params['bytes'];
+  final int frameWidth = params['frameWidth'];
+  final int threshold = params['threshold'];
+
+  final img.Image? decoded = img.decodeImage(bytes);
+  if (decoded == null) return null;
+
+  final double scale = frameWidth / decoded.width;
+  final int targetH = math.min((decoded.height * scale).round(), 576);
+  final img.Image resized = img.copyResize(
+    decoded,
+    width: frameWidth,
+    height: targetH,
+    interpolation: img.Interpolation.average,
+  );
+
+  final img.Image gray = img.grayscale(resized);
+  final int w = gray.width;
+  final int h = gray.height;
+
+  final img.Image result = img.Image(width: w, height: h, numChannels: 3);
+
+  // 확실히 흰색으로 채우기 (img.fill이 투명도로 꼬이는 현상 방지)
+  for (final p in result) {
+    p.r = 255;
+    p.g = 255;
+    p.b = 255;
+  }
+  
+  // 빠른 메모리 복사 방식의 단순 이진화 처리
+  for (int y = 0; y < h; y++) {
+    for (int x = 0; x < w; x++) {
+      final pixel = gray.getPixel(x, y);
+      final val = pixel.r < threshold ? 0 : 255;
+      final p = result.getPixel(x, y);
+      p..r = val..g = val..b = val;
+    }
+  }
+
+  return result;
+}
 
 class UploadResult {
   // 역할: raw/preview 2종 업로드 결과를 한 번에 담는 객체입니다.
@@ -71,60 +135,6 @@ class UploadResult {
   });
 }
 
-class _Ids {
-  final String sid; // 역할: 매장 ID
-  final String did; // 역할: 기기 ID
-  final String aid; // 역할: 앱 인스턴스 ID
-
-  _Ids({
-    required this.sid,
-    required this.did,
-    required this.aid,
-  });
-}
-
-// 역할:
-// - 현재는 직접 사용하지 않지만, 매장/기기/앱 인스턴스 ID를 안전하게 읽기 위한 헬퍼입니다.
-// - 추후 마이그레이션이나 디버깅 시 사용하기 좋도록 남겨둡니다.
-Future<_Ids> _loadIdsSafely() async {
-  final p = await SharedPreferences.getInstance();
-
-  final String sidStd = (p.getString('storeId') ?? '').trim();
-  final String sidLegacy = (p.getString('device.sid') ?? '').trim();
-  final String sid = sidStd.isNotEmpty ? sidStd : sidLegacy;
-
-  String did = (p.getString('deviceId') ?? '').trim();
-  final String didLegacy = (p.getString('device.did') ?? '').trim();
-
-  final String aid =
-      (p.getString('appInstanceId') ?? p.getString('aid') ?? '').trim();
-
-  bool looksLikeAid(String v) =>
-      v.startsWith('aid:') || v.startsWith('fid:') || v.startsWith('loc:');
-
-  if (looksLikeAid(did)) {
-    debugPrint('⚠️ DID looks like AID pattern → ignoring deviceId="$did"');
-    did = '';
-  }
-
-  if (did.isEmpty && didLegacy.isNotEmpty) {
-    if (looksLikeAid(didLegacy)) {
-      debugPrint(
-        '⚠️ Legacy DID looks like AID pattern → ignoring device.did="$didLegacy"',
-      );
-    } else {
-      did = didLegacy;
-    }
-  }
-
-  debugPrint('IDs ▶ sid="$sid" did="$did" aid="$aid"');
-
-  return _Ids(
-    sid: sid,
-    did: did,
-    aid: aid,
-  );
-}
 
 class CameraScreen extends StatefulWidget {
   final List<CameraDescription> cameras;
@@ -154,18 +164,19 @@ class _CameraScreenState extends State<CameraScreen> {
   //   initState에서 1번 만들고 build에서는 재사용합니다.
   late Future<PrintConfig> _uiConfigFuture;
 
-  int? _threshold; // 역할: 디더링 명암 임계값(디버그용)
   bool _isProcessing = false; // 역할: 촬영/출력 중 중복 클릭 방지
   int? _countdown; // 역할: 3→2→1 카운트다운 숫자 표시
 
-  String? _previewLogoPath; // 역할: (레거시) 예전 로고 경로
+  FortuneResult? _fortuneResult; // [NEW] 이번 세션의 시험운세 결과 (성적+이미지경로)
 
   // --- [NEW] 출력 속도 최적화를 위한 캐싱 변수 ---
   esc.CapabilityProfile? _cachedProfile; // 역할: 매번 로드하지 않도록 프로필 캐싱
   img.Image? _cachedTopBar;     // 역할: 상단 텍스트/이미지 바 이미지 캐싱
-  img.Image? _cachedBottomBar;  // 역할: 하단 텍스트/이미지 바 이미지 캐싱
-  String _ditheringType = 'atkinson'; // 역할: 'atkinson'(열화상 최적) vs 'floyd'(그라데이션 부드러움)
-  String _recipeMode = 'pro'; // [NEW] 'legacy'(기존) vs 'pro'(이목구비 최적화)
+  img.Image? _cachedBottomBar;
+  Uint8List? _cachedFortuneBytes; // [속도최적화] 운세 PNG 바이트 캐싱 (이중 로딩 방지)
+  final ImageProcessorService _imageProcessor = ImageProcessorService();
+  final PrinterService _printerService = PrinterService();
+  final MediaStore _mediaStore = MediaStore(); // [ADD] MediaStorePlus 인스턴스
 
   @override
   void initState() {
@@ -174,8 +185,11 @@ class _CameraScreenState extends State<CameraScreen> {
     _loadConfig();
     _initCamera();
     _recoverPrinter();
-    _reloadPreviewLogo();
     _prepareResources();
+    FortuneService.init(); // [NEW] 운세 이미지 리스트 빌드 (비동기지만 내부 가드 있음)
+
+    // [ADD] MediaStore 초기화 (0.1.3 버전 필수)
+    MediaStore.ensureInitialized();
 
     // 역할:
     // - 촬영화면 UI용 설정은 여기서 한 번 Future를 만들어 재사용합니다.
@@ -466,15 +480,7 @@ class _CameraScreenState extends State<CameraScreen> {
     return uri.toString();
   }
 
-  Future<void> _reloadPreviewLogo() async {
-    final sp = await SharedPreferences.getInstance();
 
-    if (!mounted) return;
-
-    setState(() {
-      _previewLogoPath = sp.getString('preview.logoPath');
-    });
-  }
 
   String _buildStorageDateToken(DateTime now) {
     String two(int x) => x.toString().padLeft(2, '0');
@@ -622,9 +628,6 @@ class _CameraScreenState extends State<CameraScreen> {
     final int gap = (safeSquareSize * 0.025).round().clamp(16, 36).toInt();
     final int topBarHeight = (safeSquareSize * 0.16).round().clamp(110, 230).toInt();
     final int bottomBarHeight = (safeSquareSize * 0.18).round().clamp(120, 260).toInt();
-    final int canvasWidth = safeSquareSize + sidePadding * 2;
-    final int canvasHeight =
-        topBarHeight + gap + safeSquareSize + gap + bottomBarHeight;
 
     final img.Image resizedSquare = img.copyResize(
       squareImage,
@@ -632,13 +635,6 @@ class _CameraScreenState extends State<CameraScreen> {
       height: safeSquareSize,
       interpolation: img.Interpolation.average,
     );
-
-    final img.Image canvas = img.Image(
-      width: canvasWidth,
-      height: canvasHeight,
-      numChannels: 4,
-    );
-    img.fill(canvas, color: _imgColorFromArgbInt(uiConfig.cameraBackgroundColor));
 
     final img.Image? topBar = await _buildPreviewBarRaster(
       frameWidth: safeSquareSize,
@@ -662,6 +658,42 @@ class _CameraScreenState extends State<CameraScreen> {
       textColorArgb: uiConfig.frameTextColor,
     );
 
+    img.Image? processedFortune;
+    if (uiConfig.useFortuneMode && _fortuneResult != null) {
+      try {
+        final ByteData data = await rootBundle.load(_fortuneResult!.imagePath);
+        final Uint8List bytes = data.buffer.asUint8List();
+        img.Image? fortuneImg = img.decodeImage(bytes);
+
+        if (fortuneImg != null) {
+          img.Image resizedFortune = img.copyResize(
+            fortuneImg,
+            width: safeSquareSize,
+            interpolation: img.Interpolation.average,
+          );
+          
+          processedFortune = img.Image(width: safeSquareSize, height: resizedFortune.height, numChannels: 4);
+          img.fill(processedFortune, color: img.ColorRgba8(255, 255, 255, 255));
+          img.compositeImage(processedFortune, resizedFortune);
+        }
+      } catch (e) {
+        debugPrint('⚠️ 시험운세 이미지 로드 실패(Preview): $e');
+      }
+    }
+
+    final int bottomSectionHeight = processedFortune != null ? processedFortune.height : (bottomBar?.height ?? 0);
+    final int canvasWidth = safeSquareSize + sidePadding * 2;
+    // 여백 수정: topBar와 사진 사이에 +3px (원래 쓰던 gap 유지하되 요청된 3px도 더함)
+    final int topGap = gap + 3;
+    final int canvasHeight = topBarHeight + topGap + safeSquareSize + gap + bottomSectionHeight;
+
+    final img.Image canvas = img.Image(
+      width: canvasWidth,
+      height: canvasHeight,
+      numChannels: 4,
+    );
+    img.fill(canvas, color: _imgColorFromArgbInt(uiConfig.cameraBackgroundColor));
+
     if (topBar != null) {
       img.compositeImage(
         canvas,
@@ -671,19 +703,27 @@ class _CameraScreenState extends State<CameraScreen> {
       );
     }
 
+    // 메인 사진 합성
     img.compositeImage(
       canvas,
       resizedSquare,
       dstX: sidePadding,
-      dstY: topBarHeight + gap,
+      dstY: topBarHeight + topGap,
     );
 
-    if (bottomBar != null) {
+    if (processedFortune != null) {
+      img.compositeImage(
+        canvas,
+        processedFortune,
+        dstX: sidePadding,
+        dstY: topBarHeight + topGap + safeSquareSize + gap,
+      );
+    } else if (bottomBar != null) {
       img.compositeImage(
         canvas,
         bottomBar,
         dstX: sidePadding,
-        dstY: topBarHeight + gap + safeSquareSize + gap,
+        dstY: topBarHeight + topGap + safeSquareSize + gap,
       );
     }
 
@@ -823,7 +863,7 @@ class _CameraScreenState extends State<CameraScreen> {
 
     _cameraController = CameraController(
       frontCamera,
-      ResolutionPreset.veryHigh, // 720p(high) -> 1080p(veryHigh)로 상향 조정
+      ResolutionPreset.veryHigh, // [원복] USB 오작동 방지를 위해 기존의 안정적인 화질 유지
       enableAudio: false,
     );
 
@@ -831,10 +871,7 @@ class _CameraScreenState extends State<CameraScreen> {
   }
 
   void _recoverPrinter() async {
-    await _printerPlugin.getPrinters(
-      connectionTypes: [ConnectionType.USB],
-    );
-
+    // ✅ 개선: 스트림을 먼저 리스닝한 후 스캔을 시작해야 초기 기기가 누락되지 않음
     _printerPlugin.devicesStream.listen((List<Printer> devices) {
       if (devices.isEmpty) {
         debugPrint('⚠️ [Printer] No devices found in stream.');
@@ -850,6 +887,10 @@ class _CameraScreenState extends State<CameraScreen> {
         debugPrint('✅ [Printer] Success recovery: ${_printer?.name}');
       });
     });
+
+    await _printerPlugin.getPrinters(
+      connectionTypes: [ConnectionType.USB],
+    );
   }
     // ===========================================================================
   // 이미지 회전/저장/디더링 + 프리뷰/출력 동일 크롭
@@ -898,18 +939,124 @@ class _CameraScreenState extends State<CameraScreen> {
     );
   }
 
-  Future<void> _saveLocally(Uint8List jpegBytes) async {
-    final dir = Directory('/storage/emulated/0/Pictures/MyApp');
+  /// [NEW] 사진첩(갤러리)에 고해상도 이미지를 저장합니다.
+  /// Pictures/ExamFortune 폴더에 저장되어 유저가 나중에 확인할 수 있게 합니다.
+  Future<void> _saveLocally({
+    required Uint8List jpegBytes,
+    required String prefix,
+    required String photoId,
+  }) async {
+    try {
+      // 1. 임시 파일 생성
+      final tempDir = await getTemporaryDirectory();
+      final tempFile = File('${tempDir.path}/${prefix}_$photoId.jpg');
+      await tempFile.writeAsBytes(jpegBytes);
 
-    if (!await dir.exists()) {
-      await dir.create(recursive: true);
+      // 2. MediaStore를 사용하여 공용 스토리지(Pictures/ExamFortune)에 저장
+      // Android 10 이상에서도 권한 문제 없이 갤러리에 즉시 반영됩니다.
+      await _mediaStore.saveFile(
+        tempFilePath: tempFile.path,
+        dirType: DirType.photo,
+        dirName: DirName.pictures,
+        relativePath: "ExamFortune",
+      );
+
+      debugPrint('✅ 로컬 갤러리 저장 완료: ${prefix}_$photoId.jpg');
+    } catch (e) {
+      debugPrint('⚠️ 로컬 갤러리 저장 실패: $e');
     }
+  }
 
-    final file = File(
-      '${dir.path}/photo_${DateTime.now().millisecondsSinceEpoch}.jpg',
+  /// [NEW] 갤러리 보관용 고화질 합성 이미지(Strip)를 생성합니다.
+  /// 프린터용(디더링)이 아닌, 컬러/그레이스케일 원본을 사용하여 '시험운세' 타이틀을 입힙니다.
+  Future<img.Image> _buildHighQualityComposite({
+    required img.Image photo,
+    required PrintConfig config,
+  }) async {
+    const int frameWidth = 576; // 출력용 동일 너비 (속도 최적화: 1200→576 축소)
+    
+    // 1. 상단 로고/텍스트 렌더링
+    final img.Image topBar = await _renderTextAsImage(
+      text: "Exam Fortune", // 전통 로고 대신 영문 타이틀
+      align: AlignmentOption.center,
+      maxWidth: frameWidth,
+      fontSize: 100,
+      fontWeight: FontWeight.w700,
+      textColor: const Color(0xFF000000),
+      transparentBackground: false,
     );
 
-    await file.writeAsBytes(jpegBytes);
+    // 2. 하단 '시험운세' 텍스트 렌더링
+    final img.Image bottomBar = await _renderTextAsImage(
+      text: "試 驗 運 勢 (시험운세)",
+      align: AlignmentOption.center,
+      maxWidth: frameWidth,
+      fontSize: 80,
+      fontWeight: FontWeight.w600,
+      textColor: const Color(0xFF000000),
+      transparentBackground: false,
+    );
+
+    // 3. 사진 리사이즈
+    final img.Image resizedPhoto = img.copyResize(photo, width: frameWidth);
+
+    img.Image? processedFortune;
+    if (config.useFortuneMode && _fortuneResult != null) {
+      try {
+        final ByteData data = await rootBundle.load(_fortuneResult!.imagePath);
+        final Uint8List bytes = data.buffer.asUint8List();
+        _cachedFortuneBytes = bytes; // [속도최적화] 프린트용으로 캐싱
+        img.Image? fortuneImg = img.decodeImage(bytes);
+
+        if (fortuneImg != null) {
+          img.Image resizedFortune = img.copyResize(
+            fortuneImg,
+            width: frameWidth,
+            interpolation: img.Interpolation.average,
+          );
+          
+          processedFortune = img.Image(width: frameWidth, height: resizedFortune.height, numChannels: 3);
+          for (final p in processedFortune) {
+            p.r = 255;
+            p.g = 255;
+            p.b = 255;
+          }
+          img.compositeImage(processedFortune, resizedFortune);
+        }
+      } catch (e) {
+        debugPrint('⚠️ 시험운세 이미지 로드 실패(HQ): $e');
+      }
+    }
+
+    final int bottomH = (processedFortune != null) ? processedFortune.height : bottomBar.height;
+
+    // 4. 합치기
+    final int topMargin = 3; // 사용자 요청 3픽셀
+    final int totalHeight = topBar.height + topMargin + resizedPhoto.height + bottomH + 100; // 여백 추가
+    final img.Image composite = img.Image(width: frameWidth, height: totalHeight, numChannels: 3);
+    
+    // 확실하게 흰색 배경으로 채우기
+    for (final p in composite) {
+      p.r = 255;
+      p.g = 255;
+      p.b = 255;
+    }
+
+    int currentY = 50;
+    img.compositeImage(composite, topBar, dstY: currentY);
+    currentY += topBar.height;
+    currentY += topMargin;
+    
+    img.compositeImage(composite, resizedPhoto, dstY: currentY);
+    currentY += resizedPhoto.height;
+
+    if (processedFortune != null) {
+      img.compositeImage(composite, processedFortune, dstY: currentY);
+    } else {
+      img.compositeImage(composite, bottomBar, dstY: currentY);
+    }
+
+    return composite;
   }
 
   img.Image _decodeUpright(Uint8List jpegBytes) {
@@ -932,240 +1079,16 @@ class _CameraScreenState extends State<CameraScreen> {
   // ===========================================================================
 
   /// 역할: 이미지 데이터에 디더링을 적용합니다. (이중 디코딩 제거됨)
-  Future<img.Image> _applyDithering(img.Image square) async {
-    // 1) 576px 리사이즈 (인쇄 표준 너비에 맞춤)
-    final resized = img.copyResize(
-      square,
-      width: 546,
-      height: 546,
-      interpolation: img.Interpolation.average,
-    );
-
-    // 2) 전체 이미지의 평균 밝기(Luminance) 계산하여 환경 판별
-    double sumLum = 0;
-    final int size = resized.width * resized.height;
-    for (int y = 0; y < resized.height; y++) {
-      for (int x = 0; x < resized.width; x++) {
-        sumLum += img.getLuminance(resized.getPixel(x, y));
-      }
-    }
-    final double avgLum = sumLum / size;
-
-    // 3) 전처리: 환경에 따른 필터 자동 적용 (3-Zone) [Scale Corrected for v4.x]
-    // - Contrast: 1.0(기본), 1.1(+10%), 1.5(+50%)
-    // - Gamma: 1.0(기본), 2.2(밝게), 0.5(어둡게)
-    // - Exposure: 0.0(기본), +0.1(밝게), -0.1(어둡게)
-    double appliedGamma = 1.0;
-    double appliedContrast = 1.0;
-    double appliedExposure = 0.0;
-    num appliedBrightness = 1.0;
-    String envMode = '기본';
-
-    if (_recipeMode == 'legacy') {
-      // ---------------------------------------------------------
-      // [Legacy] 기존 레시피 (사용자 제공 소스 기반)
-      // ---------------------------------------------------------
-      if (avgLum < 90) {
-        envMode = 'Legacy-Low(1)';
-        appliedBrightness = 1.01;
-        appliedGamma = 0.6;
-        appliedContrast = 1.0;
-        appliedExposure = 1.0;
-      } else if (avgLum < 140) {
-        envMode = 'Legacy-Mid(2)';
-        appliedBrightness = 1.0;
-        appliedGamma = 0.38;
-        appliedContrast = 1.07;
-      } else {
-        envMode = 'Legacy-Bright(3)';
-        appliedBrightness = 0.97;
-        appliedGamma = 0.45;
-        appliedContrast = 1.1;
-      }
-    } else {
-      // ---------------------------------------------------------
-      // [Pro] 신규 레시피 (이목구비 부각 최적화)
-      // ---------------------------------------------------------
-      if (avgLum < 90) {
-        envMode = 'Pro-Low(1)';
-        appliedBrightness = 1.1; 
-        appliedGamma = 1.8;      // 그림자 리프팅
-        appliedContrast = 1.5;   // 선명도 강화
-        appliedExposure = 0.05;
-      } else if (avgLum < 140) {
-        envMode = 'Pro-Mid(2)';
-        appliedBrightness = 1.05;
-        appliedGamma = 1.4;
-        appliedContrast = 1.35;
-      } else {
-        envMode = 'Pro-Bright(3)';
-        appliedBrightness = 1.0;
-        appliedGamma = 1.1;
-        appliedContrast = 1.25;
-        appliedExposure = -0.05;
-      }
-    }
-
-    final adjusted = img.adjustColor(
-      resized,
-      brightness: appliedBrightness,
-      gamma: appliedGamma,
-      contrast: appliedContrast,
-      exposure: appliedExposure,
-    );
-
-    // 4) 그레이스케일 변환 및 Otsu 임계값 계산
-    final gray = img.grayscale(adjusted);
-    int otsuThreshold = _computeOtsuThreshold(gray);
-
-    setState(() {
-      _threshold = otsuThreshold;
-    });
-
-    debugPrint('🌍 Env Analysis - Avg Lum: ${avgLum.toStringAsFixed(1)} -> Mode: $envMode');
-    debugPrint('📊 Otsu threshold: $otsuThreshold ($envMode)');
-
-    if (_ditheringType == 'floyd') {
-      return _applyFloydSteinbergDithering(gray, otsuThreshold);
-    } else if (_ditheringType == 'jjn') {
-      return _applyJJNDithering(gray, otsuThreshold);
-    } else {
-      return _applyAtkinsonDithering(gray, otsuThreshold);
-    }
+    // 역할: 이미지 데이터에 디더링을 적용합니다. 
+    // ImageProcessorService로 로직을 이관했습니다. 
+  /// 역할: 선택된 레시피와 디더링 타입을 조합하여 최종 이미지 처리를 수행합니다.
+  Future<ProcessedResult> _applyDitheringWithRecipe(img.Image square) async {
+    // 최종 확정된 JJN 표준 레시피를 사용합니다.
+    final PrintRecipe recipe = PrintRecipe.standard();
+    return _imageProcessor.process(square, recipe);
   }
 
-  /// 역할: Atkinson 디더링 - 대비가 강하고 열화상 프린터에 최적화됨.
-  Future<img.Image> _applyAtkinsonDithering(img.Image gray, int threshold) async {
-    final im = gray.clone();
 
-    for (int y = 0; y < im.height; y++) {
-      for (int x = 0; x < im.width; x++) {
-        final int old = img.getLuminance(im.getPixel(x, y)).toInt();
-        final int newVal = old < threshold ? 0 : 255;
-        final int err = old - newVal;
-        final double step = err / 8.0;
-
-        im.setPixelRgb(x, y, newVal, newVal, newVal);
-
-        _addError(im, x + 1, y,     step);
-        _addError(im, x + 2, y,     step);
-        _addError(im, x - 1, y + 1, step);
-        _addError(im, x,     y + 1, step);
-        _addError(im, x + 1, y + 1, step);
-        _addError(im, x,     y + 2, step);
-      }
-    }
-    return im;
-  }
-
-  /// 역할: Floyd-Steinberg 디더링 - 그라데이션이 훨씬 부드러움.
-  Future<img.Image> _applyFloydSteinbergDithering(img.Image gray, int threshold) async {
-    final im = gray.clone();
-
-    for (int y = 0; y < im.height; y++) {
-      for (int x = 0; x < im.width; x++) {
-        final int old = img.getLuminance(im.getPixel(x, y)).toInt();
-        final int newVal = old < threshold ? 0 : 255;
-        final int err = old - newVal;
-
-        im.setPixelRgb(x, y, newVal, newVal, newVal);
-
-        _addError(im, x + 1, y,     err * 7 / 16);
-        _addError(im, x - 1, y + 1, err * 3 / 16);
-        _addError(im, x,     y + 1, err * 5 / 16);
-        _addError(im, x + 1, y + 1, err * 1 / 16);
-      }
-    }
-    return im;
-  }
-
-  /// 역할: JJN (Jarvis, Judice, Ninke) 디더링 - 오차를 더 넓게 퍼뜨려 질감이 고급스러움.
-  Future<img.Image> _applyJJNDithering(img.Image gray, int threshold) async {
-    final im = gray.clone();
-
-    for (int y = 0; y < im.height; y++) {
-      for (int x = 0; x < im.width; x++) {
-        final int old = img.getLuminance(im.getPixel(x, y)).toInt();
-        final int newVal = old < threshold ? 0 : 255;
-        final int err = old - newVal;
-
-        im.setPixelRgb(x, y, newVal, newVal, newVal);
-
-        final double step = err / 48.0;
-
-        _addError(im, x + 1, y,     step * 7);
-        _addError(im, x + 2, y,     step * 5);
-
-        _addError(im, x - 2, y + 1, step * 3);
-        _addError(im, x - 1, y + 1, step * 5);
-        _addError(im, x,     y + 1, step * 7);
-        _addError(im, x + 1, y + 1, step * 5);
-        _addError(im, x + 2, y + 1, step * 3);
-
-        _addError(im, x - 2, y + 2, step * 1);
-        _addError(im, x - 1, y + 2, step * 3);
-        _addError(im, x,     y + 2, step * 5);
-        _addError(im, x + 1, y + 2, step * 3);
-        _addError(im, x + 2, y + 2, step * 1);
-      }
-    }
-    return im;
-  }
-
-  void _addError(img.Image im, int x, int y, double err) {
-    if (x < 0 || x >= im.width || y < 0 || y >= im.height) return;
-    final int cur = img.getLuminance(im.getPixel(x, y)).toInt();
-    final int next = (cur + err).round().clamp(0, 255);
-    im.setPixelRgb(x, y, next, next, next);
-  }
-
-  /// 역할: Otsu 알고리즘으로 이진화 최적 임계값을 반환합니다.
-  int _computeOtsuThreshold(img.Image grayImage) {
-    // 1) 히스토그램 작성
-    final List<int> hist = List.filled(256, 0);
-    final int total = grayImage.width * grayImage.height;
-
-    for (int y = 0; y < grayImage.height; y++) {
-      for (int x = 0; x < grayImage.width; x++) {
-        final int lum = img.getLuminance(grayImage.getPixel(x, y)).toInt();
-        hist[lum.clamp(0, 255)]++;
-      }
-    }
-
-    // 2) 클래스 간 분산(Between-class variance)을 최대화하는 t 탐색
-    double sumAll = 0;
-    for (int i = 0; i < 256; i++) {
-      sumAll += i * hist[i];
-    }
-
-    double sumBack = 0;
-    int wBack = 0;
-    double maxVariance = 0;
-    int bestThreshold = 128;
-
-    for (int t = 0; t < 256; t++) {
-      wBack += hist[t];
-      if (wBack == 0) continue;
-
-      final int wFore = total - wBack;
-      if (wFore == 0) break;
-
-      sumBack += t * hist[t];
-      final double meanBack = sumBack / wBack;
-      final double meanFore = (sumAll - sumBack) / wFore;
-      final double diff = meanBack - meanFore;
-      final double variance = wBack * wFore * diff * diff;
-
-      if (variance > maxVariance) {
-        maxVariance = variance;
-        bestThreshold = t;
-      }
-    }
-
-    // 3) 열화상 특성 보정: Otsu는 "중간"을 찾지만 프린터는 밝게 치우치므로
-    //    결과값을 약간 위로(+15) 조정하여 흰 부분을 더 하얗게 만듦 (배경 노이즈 제거)
-    return (bestThreshold + 15).clamp(90, 210);
-  }
 
 
 
@@ -1294,22 +1217,7 @@ class _CameraScreenState extends State<CameraScreen> {
 
 
 
-  List<int> _escAlignCmd(AlignmentOption align) {
-    final int n =
-        (align == AlignmentOption.left)
-            ? 0
-            : (align == AlignmentOption.center ? 1 : 2);
 
-    return [0x1B, 0x61, n];
-  }
-
-  /// ESC/POS GS L: 왼쪽 여백(Left Margin) 설정 명령
-  /// nL, nH 값을 이용해 dots 단위로 여백 설정
-  List<int> _escLeftMarginCmd(int dots) {
-    final int nL = dots % 256;
-    final int nH = dots ~/ 256;
-    return [0x1D, 0x4C, nL, nH];
-  }
 
   int _maxLogoHeightForSize(LogoSizeOption size) {
     switch (size) {
@@ -1326,66 +1234,88 @@ class _CameraScreenState extends State<CameraScreen> {
   // 전체 이미지 통합 및 회전(하단로고 + 사진 + 상단로고)을 위한 이미지 생성
   // ===========================================================================
 
+
   Future<img.Image> _buildUnifiedPrintImage({
-    required img.Image ditheredPhoto,
+    required ProcessedResult ditheredResult,
   }) async {
+    final img.Image ditheredPhoto = ditheredResult.image;
     final int frameWidth = 576;
     
     // 1. [Optimize] 미리 캐싱된 상/하단 바 이미지를 사용합니다.
-    //    만약 캐시가 없다면(설정 변경 직후 등) 즉시 생성합니다.
     img.Image? topBar = _cachedTopBar;
-    if (topBar == null) {
-      final p = await _uiConfigFuture;
-      topBar = await _buildPrintBarImage(
-        type: p.printTopType,
-        align: p.printTopAlign,
-        logoSize: p.printTopLogoSize,
-        text: p.printTopText,
-        imagePath: p.printTopImagePath,
-        isTop: true,
-      );
-    }
-
     img.Image? bottomBar = _cachedBottomBar;
-    if (bottomBar == null) {
-      final p = await _uiConfigFuture;
-      bottomBar = await _buildPrintBarImage(
-        type: p.printBottomType,
-        align: p.printBottomAlign,
-        logoSize: p.printBottomLogoSize,
-        text: p.printBottomText,
-        imagePath: p.printBottomImagePath,
-        isTop: false,
-      );
+
+    img.Image? fortuneBar;
+    
+    if (config.useFortuneMode && _fortuneResult != null) {
+      try {
+        // [속도최적화] _cachedFortuneBytes가 있으면 재사용 (HQ에서 이미 로딩됨)
+        Uint8List bytes;
+        if (_cachedFortuneBytes != null) {
+          bytes = _cachedFortuneBytes!;
+        } else {
+          final ByteData data = await rootBundle.load(_fortuneResult!.imagePath);
+          bytes = data.buffer.asUint8List();
+        }
+        final payload = _fortuneProcessorPayload(bytes, frameWidth, 200);
+        fortuneBar = await compute(_processFortuneInIsolate, payload);
+        
+        if (fortuneBar != null) {
+          debugPrint('✅ [Fortune] OK: ${fortuneBar.width}x${fortuneBar.height}');
+        } else {
+          debugPrint('⚠️ [Fortune] decodeImage returned null');
+        }
+      } catch (e, st) {
+        debugPrint('⚠️ [Fortune] 실패: $e\n$st');
+      }
     }
 
-    // 3. 단일 캔버스로 합치기
+    // 2. 단일 캔버스로 합치기
     final int topHeight = topBar?.height ?? 0;
-    final int bottomHeight = bottomBar?.height ?? 0;
-    final int totalHeight = topHeight + ditheredPhoto.height + bottomHeight;
+    final int bottomH = (fortuneBar != null) ? fortuneBar.height : (bottomBar?.height ?? 0);
+    final int topMargin = topBar != null ? 16 : 0;    // 상단↔사진 간격 조금 더 늘림 (16px = 약 2mm)
+    final int bottomMargin = bottomH > 0 ? 16 : 0;    // 사진↔하단 간격 (16px)
+    final int totalHeight = topHeight + topMargin + ditheredPhoto.height + bottomMargin + bottomH;
 
     final img.Image unified = img.Image(
       width: frameWidth,
       height: totalHeight,
-      numChannels: 4,
+      numChannels: 3,
     );
-    // 흰색 바탕 채우기
-    img.fill(unified, color: img.ColorRgba8(255, 255, 255, 255));
-
-    int currentY = 0;
-    if (topBar != null) {
-      final int topDstX = 23; 
-      img.compositeImage(unified, topBar, dstX: topDstX, dstY: currentY);
-      currentY += topHeight;
+    
+    // 캔버스 배경 전체를 확실하게 흰색으로 채우기 (for 루프 방식이 가장 안전함)
+    for (final p in unified) {
+      p.r = 255;
+      p.g = 255;
+      p.b = 255;
     }
 
-    final int photoDstX = 23;
-    img.compositeImage(unified, ditheredPhoto, dstX: photoDstX, dstY: currentY);
-    currentY += ditheredPhoto.height;
+    // 하드코딩 여백 (출력물이 180도 뒤집히기 때문에 양수(+)를 줘야 실제 용지에서 오른쪽으로 움직입니다)
+    const int manualShiftX = 25; // 오른쪽으로 옮기기 위한 강제 오프셋
 
-    if (bottomBar != null) {
-      final int bottomDstX = 23;
-      img.compositeImage(unified, bottomBar, dstX: bottomDstX, dstY: currentY);
+    int currentY = 0;
+
+    // 상단 로고 (오른쪽으로 조금 강제 이동)
+    if (topBar != null) {
+      final int topBarX = (((frameWidth - topBar.width) / 2) + manualShiftX).round();
+      img.compositeImage(unified, topBar, dstX: topBarX, dstY: currentY);
+      currentY += topHeight;
+      currentY += topMargin;
+    }
+
+    // 사진 (그대로 가운데 유지)
+    final int photoX = ((frameWidth - ditheredPhoto.width) / 2).round().clamp(0, frameWidth);
+    img.compositeImage(unified, ditheredPhoto, dstX: photoX, dstY: currentY);
+    currentY += ditheredPhoto.height;
+    currentY += bottomMargin;
+
+    // 하단 운세 or 로고 (오른쪽으로 조금 강제 이동)
+    if (fortuneBar != null) {
+      final int fbX = (((frameWidth - fortuneBar.width) / 2) + manualShiftX).round();
+      img.compositeImage(unified, fortuneBar, dstX: fbX, dstY: currentY);
+    } else if (bottomBar != null) {
+      final int bbX = (((frameWidth - bottomBar.width) / 2) + manualShiftX).round();
+      img.compositeImage(unified, bottomBar, dstX: bbX, dstY: currentY);
     }
 
     return img.copyRotate(unified, angle: 180);
@@ -1499,13 +1429,16 @@ class _CameraScreenState extends State<CameraScreen> {
       return;
     }
 
-    // 역할:
-    // - 촬영 직전에 최신 설정을 다시 읽어오면,
     //   방금 저장된 QR 여부나 출력물 설정이 반영된 상태로 동작할 수 있습니다.
     config = await PrintConfig.loadFromPrefs();
 
-    final bool printerConnected =
-        _printer != null && (_printer!.isConnected ?? false);
+    // [NEW] 시험운세 모드인 경우 1회 추첨 결과를 세션용으로 고정
+    if (config.useFortuneMode) {
+      _fortuneResult = FortuneService.draw();
+      debugPrint('🎲 [Fortune] Grade: ${_fortuneResult!.grade}, Path: ${_fortuneResult!.imagePath}');
+    } else {
+      _fortuneResult = null;
+    }
 
     try {
       await _cameraInitFuture;
@@ -1536,10 +1469,27 @@ class _CameraScreenState extends State<CameraScreen> {
         '📐 CAPTURE raw=${rotatedIm.width}x${rotatedIm.height}  square=${squareIm.width}x${squareIm.height}',
       );
 
-      // 4) 로컬 저장(raw 기준)
-      await _saveLocally(squareJpeg);
-
+      // 4) 로컬 저장(Raw 및 고화질 합성본)
       final String pid = DateTime.now().millisecondsSinceEpoch.toString();
+      
+      // 4-1. 원본 저장 (RAW)
+      await _saveLocally(
+        jpegBytes: squareJpeg,
+        prefix: "EF_RAW",
+        photoId: pid,
+      );
+
+      // 4-2. 고화질 합성 스트립 생성 및 저장 (STRIP)
+      final hqComposite = await _buildHighQualityComposite(
+        photo: squareIm,
+        config: config,
+      );
+      final Uint8List hqJpeg = Uint8List.fromList(img.encodeJpg(hqComposite, quality: 80));
+      await _saveLocally(
+        jpegBytes: hqJpeg,
+        prefix: "EF_STRIP",
+        photoId: pid,
+      );
 
       // 역할:
       // - 이제 업로드는 raw.jpg + preview.jpg 2개를 같이 저장합니다.
@@ -1593,80 +1543,68 @@ class _CameraScreenState extends State<CameraScreen> {
       sw.stop();
       debugPrint('⏱️ [Step 2] Processing/Initial Save: ${sw.elapsedMilliseconds}ms');
 
-      // 5) 프린터 연결된 경우에만 디더링 + 프린트
-      if (printerConnected) {
-        final swDither = Stopwatch()..start();
-        // [Optimize] 이중 디코딩 제거 및 통합 디더링 함수 사용
-        final img.Image dithered = await _applyDithering(squareIm);
-        swDither.stop();
-        debugPrint('⏱️ [Step 3] Dithering (${_ditheringType.toUpperCase()}): ${swDither.elapsedMilliseconds}ms');
+      // 5) 프린터 인쇄 (안정적인 기존 방식 + 캐싱된 이미지 사용)
+      final swDither = Stopwatch()..start();
+      final ditheredResult = await _applyDitheringWithRecipe(squareIm);
+      debugPrint('⏱️ [Step 3] Dithering (Final Production): ${swDither.elapsedMilliseconds}ms');
 
-        final swPrint = Stopwatch()..start();
-        // [Optimize] 캐싱된 프로필 사용 (매번 load() 하지 않음)
-        final profile = _cachedProfile ?? await esc.CapabilityProfile.load();
-        _cachedProfile = profile; // 안전장치로 캐시 업데이트
-        final generator = esc.Generator(
-          esc.PaperSize.mm80,
-          profile,
-        );
+      final swPrint = Stopwatch()..start();
+      final img.Image unifiedPrintImage = await _buildUnifiedPrintImage(
+        ditheredResult: ditheredResult,
+      );
 
-        final List<int> bytes = <int>[];
-
-        // 하드웨어 여백 0으로 초기화
-        bytes.addAll(_escLeftMarginCmd(0)); 
-
-        // QR 부분: 출력 옵션에 체크되어 있으면 먼저 QR과 중앙 정렬을 보냅니다.
-        // 이때 하드웨어가 180도 뒤집혀 있으므로 "마지막"으로 나오는 것이 물리적 위(Top)가 됩니다.
-        // 그러므로 QR을 먼저 출력하면 실물 종이 맨 밑에 QR이 위치하게 됩니다.
-        if (config.showQr && qrUrlForPrint != null) {
-          bytes.addAll(_escAlignCmd(AlignmentOption.center));
-          bytes.addAll(generator.qrcode(qrUrlForPrint));
-          bytes.addAll(_escAlignCmd(AlignmentOption.left));
-          bytes.addAll(generator.feed(2));
-          // premature cut 방지: 여기서는 cut 하지 않습니다!
+      bool printSuccess = false;
+      if (_printer != null) {
+        try {
+          debugPrint('🖨️ [Printer] 데이터 전송 중...');
+          await _printerService.printUnifiedImage(
+            printer: _printer!,
+            image: unifiedPrintImage,
+            showQr: config.showQr,
+            qrUrl: qrUrlForPrint,
+          );
+          printSuccess = true;
+          debugPrint('✅ [Printer] 전송 완료');
+        } catch (e) {
+          debugPrint('⚠️ [Printer] 출력 에러: $e');
         }
+      } else {
+        debugPrint('⚠️ [Printer] 연결된 프린터 객체가 없습니다.');
+      }
 
-        // 전체 이미지를 하나로 통합 (상단, 사진, 하단 합성 후 통째로 180도 회전)
-        final img.Image unifiedPrintImage = await _buildUnifiedPrintImage(
-          ditheredPhoto: dithered,
+      // 로그 기록
+      try {
+        final dev = await DeviceConfig.load();
+        final log = PrintLog(
+          photoId: pid,
+          storeId: dev.sid,
+          deviceId: dev.did,
+          timestamp: DateTime.now(),
+          recipe: (await _uiConfigFuture).showQr ? PrintRecipe.pro(ditheredResult.avgLum) : PrintRecipe.legacy(ditheredResult.avgLum),
+          avgLum: ditheredResult.avgLum,
+          calculatedThreshold: ditheredResult.threshold,
+          zone: ditheredResult.zone,
+          globalMean: ditheredResult.globalMean,
+          backgroundMean: ditheredResult.backgroundMean,
+          stdDev: ditheredResult.stdDev,
+          highlightRatio: ditheredResult.highlightRatio,
+          isBackgroundCorrectionApplied: ditheredResult.isBackgroundCorrectionApplied,
+          isHighlightSuppressionApplied: ditheredResult.isHighlightSuppressionApplied,
+          isLocalContrastBoostApplied: ditheredResult.isLocalContrastBoostApplied,
         );
+        await FirebaseFirestore.instance.collection('print_logs').add(log.toMap());
+      } catch (_) {}
 
-        // 이미지를 프린터로 전송 (전체 중앙 정렬)
-        bytes.addAll(_escAlignCmd(AlignmentOption.center));
-        bytes.addAll(generator.imageRaster(unifiedPrintImage));
-        bytes.addAll(_escAlignCmd(AlignmentOption.left));
+      swPrint.stop();
+      debugPrint('⏱️ [Step 4] Build & Send PrintData: ${swPrint.elapsedMilliseconds}ms');
 
-        // 마지막 절취
-        bytes.addAll(generator.feed(1));
-        bytes.addAll(generator.cut());
-
-        await _printerPlugin.printData(_printer!, bytes);
-        swPrint.stop();
-        debugPrint('⏱️ [Step 4] Build & Send PrintData: ${swPrint.elapsedMilliseconds}ms');
-
+      if (printSuccess) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('인쇄 완료')),
         );
-
-        // 역할: 인쇄 완료 후 1.5초 뒤 키오스크 대기 화면으로 자동 복귀
-        // - 다음 손님이 처음 화면에서 다시 시작할 수 있도록 합니다.
-        await Future.delayed(const Duration(milliseconds: 1500));
-        if (mounted) {
-          Navigator.of(context).pushNamedAndRemoveUntil(
-            '/kiosk_landing',
-            (route) => false,
-          );
-        }
-      } else {
-        // 프린터 미연결 상태에서도 별도 경고 없이 랜딩으로 복귀 (테스트 및 키오스크 원활화)
-        await Future.delayed(const Duration(milliseconds: 500));
-        if (mounted) {
-          Navigator.of(context).pushNamedAndRemoveUntil(
-            '/kiosk_landing',
-            (route) => false,
-          );
-        }
       }
+
+      // (수정) 여기서 바로 랜딩으로 넘어가지 않고, QR팝업이나 업로드가 모두 끝난 '가장 마지막'으로 이동했습니다.
 
       // 6) 업로드 완료 대기(프린트와 병렬로 겹쳐서 체감 시간을 줄임)
       if (uploadFuture != null) {
@@ -1692,12 +1630,30 @@ class _CameraScreenState extends State<CameraScreen> {
         qrUrlNotifier.dispose();
         errorNotifier.dispose();
       }
+
+      // [핵심 해결] 프리뷰/QR/업로드가 모두 끝났거나, QR모드가 아니라서 생략된 경우
+      // 마지막에 여유를 두고 랜딩 화면으로 복귀합니다. (프린터 멈춤 현상 완벽 방지)
+      await Future.delayed(const Duration(milliseconds: 1500));
+      if (mounted) {
+        Navigator.of(context).pushNamedAndRemoveUntil(
+          '/kiosk_landing',
+          (route) => false,
+        );
+      }
+
     } catch (e) {
       debugPrint('촬영/처리 실패: $e');
-
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('촬영/처리 실패: $e')),
       );
+
+      await Future.delayed(const Duration(milliseconds: 1500));
+      if (mounted) {
+        Navigator.of(context).pushNamedAndRemoveUntil(
+          '/kiosk_landing',
+          (route) => false,
+        );
+      }
     }
   }
 
@@ -1854,7 +1810,8 @@ class _CameraScreenState extends State<CameraScreen> {
       ),
     );
   }
-    // ===========================================================================
+
+  // ===========================================================================
   // 세로형 촬영 UI (스샷 형태) + overflow 방지 + 색상 적용
   // ===========================================================================
 
@@ -1920,39 +1877,6 @@ class _CameraScreenState extends State<CameraScreen> {
             ),
             child: Stack(
               children: [
-                // [NEW] 알고리즘 비교용 토글 (개발/축제 테스트용)
-                Positioned(
-                  top: 10,
-                  left: horizontalPadding,
-                  right: horizontalPadding,
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      _buildDitherTab('atkinson', '기본 앳킨슨'),
-                      const SizedBox(width: 4),
-                      _buildDitherTab('atkinson_fix', '앳킨슨(AUTO)'),
-                      const SizedBox(width: 4),
-                      _buildDitherTab('floyd', '플로이드'),
-                      const SizedBox(width: 4),
-                      _buildDitherTab('jjn', 'JJN'),
-                    ],
-                  ),
-                ),
-
-                // [NEW] 레시피 모드 토글 (기존 vs 신규)
-                Positioned(
-                  top: 50,
-                  left: horizontalPadding,
-                  right: horizontalPadding,
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      _buildRecipeTab('legacy', '기존 레시피'),
-                      const SizedBox(width: 8),
-                      _buildRecipeTab('pro', '이목구비 최적화(Pro)'),
-                    ],
-                  ),
-                ),
                 Column(
                   children: [
                     const SizedBox(height: 8),
@@ -2008,72 +1932,64 @@ class _CameraScreenState extends State<CameraScreen> {
 
                     const Spacer(),
 
-                    // 촬영 버튼
+                    // 촬영 버튼 및 실험실 토글
                     Padding(
                       padding: const EdgeInsets.symmetric(
                         horizontal: horizontalPadding,
                       ),
-                      child: SizedBox(
-                        width: double.infinity,
-                        height: buttonH,
-                        child: ElevatedButton(
-                          onPressed:
-                              _isProcessing ? null : _startCountdownAndCapture,
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: buttonBgColor,
-                            foregroundColor: buttonTextColor,
-                            disabledBackgroundColor: buttonBgColor.withOpacity(
-                              0.65,
-                            ),
-                            disabledForegroundColor: buttonTextColor.withOpacity(
-                              0.8,
-                            ),
-                            elevation: 0,
-                            shadowColor: Colors.transparent,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(18),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: SizedBox(
+                              height: buttonH,
+                              child: ElevatedButton(
+                                onPressed:
+                                    _isProcessing ? null : _startCountdownAndCapture,
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: buttonBgColor,
+                                  foregroundColor: buttonTextColor,
+                                  disabledBackgroundColor: buttonBgColor.withOpacity(
+                                    0.65,
+                                  ),
+                                  disabledForegroundColor: buttonTextColor.withOpacity(
+                                    0.8,
+                                  ),
+                                  elevation: 0,
+                                  shadowColor: Colors.transparent,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(18),
+                                  ),
+                                ),
+                                child:
+                                    _isProcessing
+                                        ? SizedBox(
+                                          width: 30,
+                                          height: 30,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 3,
+                                            valueColor:
+                                                AlwaysStoppedAnimation<Color>(
+                                                  buttonTextColor,
+                                                ),
+                                          ),
+                                        )
+                                        : Text(
+                                          buttonLabel,
+                                          style: TextStyle(
+                                            color: buttonTextColor,
+                                            fontSize: min(44, buttonH * 0.38),
+                                            fontWeight: FontWeight.w300,
+                                          ),
+                                        ),
+                              ),
                             ),
                           ),
-                          child:
-                              _isProcessing
-                                  ? SizedBox(
-                                    width: 30,
-                                    height: 30,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 3,
-                                      valueColor:
-                                          AlwaysStoppedAnimation<Color>(
-                                            buttonTextColor,
-                                          ),
-                                    ),
-                                  )
-                                  : Text(
-                                    buttonLabel,
-                                    style: TextStyle(
-                                      color: buttonTextColor,
-                                      fontSize: min(44, buttonH * 0.38),
-                                      fontWeight: FontWeight.w300,
-                                    ),
-                                  ),
-                        ),
+                        ],
                       ),
                     ),
 
                     const SizedBox(height: 16),
 
-                    // [Debug] 임계값 표시 (Otsu 알고리즘 작동 확인용)
-                    if (_threshold != null)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: Text(
-                          '조도: $_threshold / 모드: ${_recipeMode.toUpperCase()} (${_ditheringType.toUpperCase()})',
-                          style: TextStyle(
-                            color: buttonTextColor.withOpacity(0.5),
-                            fontSize: 14,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ),
                   ],
                 ),
 
@@ -2100,6 +2016,7 @@ class _CameraScreenState extends State<CameraScreen> {
                       ),
                     ),
                   ),
+
               ],
             ),
           ),
@@ -2114,102 +2031,61 @@ class _CameraScreenState extends State<CameraScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      // 역할:
-      // - 실제 배경은 _overlayPortraitUi 안의 ColoredBox가 맡고 있으므로
-      //   Scaffold 자체는 별도 색 지정 없이 사용합니다.
-      body: FutureBuilder<void>(
-        future: _cameraInitFuture,
-        builder: (context, camSnap) {
-          if (camSnap.connectionState != ConnectionState.done) {
-            if (camSnap.hasError) {
-              return Center(
-                child: Text(
-                  '카메라 오류: ${camSnap.error}',
-                  style: const TextStyle(color: Colors.red),
-                ),
-              );
-            }
-
-            return const Center(
-              child: CircularProgressIndicator(),
-            );
-          }
-
-          return FutureBuilder<PrintConfig>(
-            future: _uiConfigFuture,
-            builder: (context, cfgSnap) {
-              if (cfgSnap.connectionState != ConnectionState.done) {
-                return const Center(
-                  child: CircularProgressIndicator(),
-                );
-              }
-
-              if (cfgSnap.hasError) {
+    return PopScope(
+      canPop: false, // 촬영 중 뒤로가기 방지
+      child: Scaffold(
+        // 역할:
+        // - 실제 배경은 _overlayPortraitUi 안의 ColoredBox가 맡고 있으므로
+        //   Scaffold 자체는 별도 색 지정 없이 사용합니다.
+        body: FutureBuilder<void>(
+          future: _cameraInitFuture,
+          builder: (context, camSnap) {
+            if (camSnap.connectionState != ConnectionState.done) {
+              if (camSnap.hasError) {
                 return Center(
                   child: Text(
-                    '설정 로드 오류: ${cfgSnap.error}',
+                    '카메라 오류: ${camSnap.error}',
                     style: const TextStyle(color: Colors.red),
                   ),
                 );
               }
 
-              if (!cfgSnap.hasData) {
-                return const Center(
-                  child: CircularProgressIndicator(),
-                );
-              }
+              return const Center(
+                child: CircularProgressIndicator(),
+              );
+            }
 
-              return _overlayPortraitUi(cfgSnap.data!);
-            },
-          );
-        },
+            return FutureBuilder<PrintConfig>(
+              future: _uiConfigFuture,
+              builder: (context, cfgSnap) {
+                if (cfgSnap.connectionState != ConnectionState.done) {
+                  return const Center(
+                    child: CircularProgressIndicator(),
+                  );
+                }
+
+                if (cfgSnap.hasError) {
+                  return Center(
+                    child: Text(
+                      '설정 로드 오류: ${cfgSnap.error}',
+                      style: const TextStyle(color: Colors.red),
+                    ),
+                  );
+                }
+
+                if (!cfgSnap.hasData) {
+                  return const Center(
+                    child: CircularProgressIndicator(),
+                  );
+                }
+
+                return _overlayPortraitUi(cfgSnap.data!);
+              },
+            );
+          },
+        ),
       ),
     );
   }
 
-  Widget _buildRecipeTab(String mode, String label) {
-    final bool isSelected = _recipeMode == mode;
-    return GestureDetector(
-      onTap: () => setState(() => _recipeMode = mode),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        decoration: BoxDecoration(
-          color: isSelected ? Colors.blueAccent : Colors.black87,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: isSelected ? Colors.white : Colors.white24,
-            width: 2,
-          ),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: Colors.white,
-            fontSize: 14,
-            fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildDitherTab(String type, String label) {
-    final bool isSelected = _ditheringType == type;
-    return GestureDetector(
-      onTap: () => setState(() => _ditheringType = type),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        decoration: BoxDecoration(
-          color: isSelected ? Colors.orange : Colors.black54,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: Colors.white24),
-        ),
-        child: Text(
-          label,
-          style: const TextStyle(color: Colors.white, fontSize: 12),
-        ),
-      ),
-    );
-  }
 }

@@ -47,8 +47,16 @@ class PrintConfig {
   // ===========================================================================
 
   bool showQr; // 역할: QR 출력/업로드 기능 ON/OFF
+  String kakaoQrLink; // ✅ 역할: 카카오뱅크 입금 유도 고정 링크
+  String bankName; // [NEW] 은행명 (예: 카카오뱅크)
+  String accountNumber; // [NEW] 계좌번호
+  String accountHolder; // [NEW] 예금주
+  int paymentAmount; // [NEW] 촬영 금액 (단위: 원)
+
   String previewTemplate; // 역할: (레거시) 촬영화면 템플릿 이름
   String printTemplate; // 역할: (레거시) 출력물 템플릿 이름
+
+  bool useFortuneMode; // [NEW] 시험운세 모드 사용 여부 (On/Off)
 
   // ===========================================================================
   // 카메라 화면(UI) 커스터마이징 필드
@@ -105,6 +113,11 @@ class PrintConfig {
 
   PrintConfig({
     required this.showQr,
+    required this.kakaoQrLink,
+    required this.bankName,
+    required this.accountNumber,
+    required this.accountHolder,
+    required this.paymentAmount,
     required this.previewTemplate,
     required this.printTemplate,
 
@@ -143,6 +156,7 @@ class PrintConfig {
     required this.previewBottomLogoSize,
     this.previewBottomText,
     this.previewBottomImagePath,
+    required this.useFortuneMode,
   });
 
   // ===========================================================================
@@ -184,6 +198,10 @@ class PrintConfig {
       'previewTopImagePath',
       'previewBottomText',
       'previewBottomImagePath',
+      'kakaoQrLink',
+      'bankName',
+      'accountNumber',
+      'accountHolder',
     ];
 
     for (final key in stringKeys) {
@@ -194,6 +212,10 @@ class PrintConfig {
 
     if (prefs.containsKey('showQr') && prefs.get('showQr') is! bool) {
       await prefs.remove('showQr');
+    }
+
+    if (prefs.containsKey('paymentAmount') && prefs.get('paymentAmount') is! int) {
+      await prefs.remove('paymentAmount');
     }
 
     final intKeys = <String>[
@@ -237,8 +259,16 @@ class PrintConfig {
     await _cleanupWrongTypes(prefs);
 
     final showQr = prefs.getBool('showQr') ?? true;
+    final kakaoQrLink = prefs.getString('kakaoQrLink') ?? '';
+    final bankName = prefs.getString('bankName') ?? '카카오뱅크';
+    final accountNumber = prefs.getString('accountNumber') ?? '3333-37-063-0919';
+    final accountHolder = prefs.getString('accountHolder') ?? '이재훈';
+    final paymentAmount = prefs.getInt('paymentAmount') ?? 500;
+
     final previewTemplate = prefs.getString('previewTemplate') ?? 'template1';
     final printTemplate = prefs.getString('printTemplate') ?? 'template1';
+
+    final useFortuneMode = prefs.getBool('useFortuneMode') ?? false;
 
     // 역할:
     // - 촬영화면 색상 기본값입니다.
@@ -337,6 +367,11 @@ class PrintConfig {
 
     return PrintConfig(
       showQr: showQr,
+      kakaoQrLink: kakaoQrLink,
+      bankName: bankName,
+      accountNumber: accountNumber,
+      accountHolder: accountHolder,
+      paymentAmount: paymentAmount,
       previewTemplate: previewTemplate,
       printTemplate: printTemplate,
 
@@ -377,6 +412,7 @@ class PrintConfig {
       previewBottomLogoSize: previewBottomLogoSize,
       previewBottomText: prefs.getString('previewBottomText'),
       previewBottomImagePath: prefs.getString('previewBottomImagePath'),
+      useFortuneMode: useFortuneMode,
     );
   }
 
@@ -392,8 +428,15 @@ class PrintConfig {
 
     // 공통
     await prefs.setBool('showQr', showQr);
+    await prefs.setString('kakaoQrLink', kakaoQrLink);
+    await prefs.setString('bankName', bankName);
+    await prefs.setString('accountNumber', accountNumber);
+    await prefs.setString('accountHolder', accountHolder);
+    await prefs.setInt('paymentAmount', paymentAmount);
+
     await prefs.setString('previewTemplate', previewTemplate);
     await prefs.setString('printTemplate', printTemplate);
+    await prefs.setBool('useFortuneMode', useFortuneMode);
 
     // camera UI
     await prefs.setInt('cameraBackgroundColor', cameraBackgroundColor);
@@ -635,5 +678,21 @@ class PrintConfig {
   Future<void> saveShowQrToPrefs() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('showQr', showQr);
+    await prefs.setString('kakaoQrLink', kakaoQrLink);
+  }
+
+  /// ✅ 역할: 결제 계좌 정보만 따로 저장
+  Future<void> savePaymentInfoToPrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('bankName', bankName);
+    await prefs.setString('accountNumber', accountNumber);
+    await prefs.setString('accountHolder', accountHolder);
+    await prefs.setInt('paymentAmount', paymentAmount);
+  }
+
+  /// ✅ 역할: 시험운세 모드 On/Off 정보만 저장
+  Future<void> saveFortuneModeToPrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('useFortuneMode', useFortuneMode);
   }
 }

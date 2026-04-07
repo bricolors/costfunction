@@ -34,7 +34,7 @@ Future<({String pid, String downloadUrl, String webUrl})> uploadJpegBytes(
   Uint8List bytes,
 ) async {
   final dev = await DeviceConfig.load(); // sid/did 확보
-  final sid = dev!.sid, did = dev.did;
+  final sid = dev.sid, did = dev.did;
   final pid = generatePid();
   final ref = _refFor(sid, pid);
 
@@ -58,7 +58,7 @@ Future<({String pid, String downloadUrl, String webUrl})> uploadJpegFile(
   File file,
 ) async {
   final dev = await DeviceConfig.load();
-  final sid = dev!.sid, did = dev.did;
+  final sid = dev.sid, did = dev.did;
   final pid = generatePid();
   final ref = _refFor(sid, pid);
 

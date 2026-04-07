@@ -45,3 +45,12 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/fortune/A/
+    - assets/fortune/Aplus/
+    - assets/fortune/B/
+    - assets/fortune/Bplus/
+    - assets/fortune/Cplus/
+    - assets/fortune/D/
+    - assets/fortune/F/
+    - assets/fortune/c/

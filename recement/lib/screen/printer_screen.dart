@@ -10,6 +10,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_thermal_printer/flutter_thermal_printer.dart';
 import 'package:flutter_thermal_printer/utils/printer.dart';
 
@@ -34,9 +35,12 @@ class _PrinterScreenState extends State<PrinterScreen> {
   @override
   void initState() {
     super.initState();
+    // 역할: 키오스크 모드(상단바 숨김)에서 돌아왔을 때 시스템 UI 복구
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    
     _loadConfig();
-    _scanPrinters();
-    _listenPrinterStream();
+    _listenPrinterStream(); // 1. 스트림을 먼저 리스닝 시작
+    _scanPrinters();        // 2. 그 다음 스캔을 시작해야 초기 기기가 누락되지 않음
   }
 
   @override
@@ -113,7 +117,10 @@ class _PrinterScreenState extends State<PrinterScreen> {
               _buildConfigCard(ready: ready),
               const SizedBox(height: 16),
 
-              _buildKioskStartButton(enabled: true), // 항상 활성화 (프린터 없어도 진행)
+              // ✅ 개선: 연결된 프린터가 있을 때만 버튼 활성화
+              _buildKioskStartButton(
+                enabled: _usbPrinters.any((p) => p.isConnected == true),
+              ),
             ],
           ),
         ),
@@ -237,6 +244,33 @@ class _PrinterScreenState extends State<PrinterScreen> {
                 ),
                 const Divider(height: 1),
 
+                SwitchListTile(
+                  title: const Text('시험운세 모드 사용 (A+~F)'),
+                  subtitle: const Text('촬영 후 사진 하단에 랜덤 성적표를 출력합니다.'),
+                  value: _config!.useFortuneMode,
+                  onChanged: (value) async {
+                    setState(() {
+                      _config!.useFortuneMode = value;
+                    });
+                    await _config!.saveFortuneModeToPrefs();
+                  },
+                ),
+                const Divider(height: 1),
+
+                ListTile(
+                  title: const Text('결제 계좌 및 금액 설정'),
+                  subtitle: Text(
+                    _config!.bankName.isEmpty 
+                        ? '계좌 정보를 등록해주세요' 
+                        : '${_config!.bankName} ${_config!.accountNumber} (${_config!.paymentAmount}원)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: const Icon(Icons.edit),
+                  onTap: () => _showPaymentConfigDialog(),
+                ),
+                const Divider(height: 1),
+
                 ListTile(
                   title: const Text('출력물 커스터마이징'),
                   subtitle: const Text('상단/하단 이미지·텍스트 및 정렬 설정'),
@@ -268,30 +302,131 @@ class _PrinterScreenState extends State<PrinterScreen> {
     );
   }
 
-  Widget _buildKioskStartButton({required bool enabled}) {
-    return SizedBox(
-      width: double.infinity,
-      height: 64,
-      child: ElevatedButton(
-        onPressed: () {
-          Navigator.pushNamed(context, '/kiosk_landing');
-        },
-        style: ElevatedButton.styleFrom(
-          backgroundColor: Colors.black,
-          foregroundColor: Colors.white,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(18),
+  Future<void> _showPaymentConfigDialog() async {
+    final bankController = TextEditingController(text: _config!.bankName);
+    final accController = TextEditingController(text: _config!.accountNumber);
+    final holderController = TextEditingController(text: _config!.accountHolder);
+    final amountController = TextEditingController(text: _config!.paymentAmount.toString());
+    final linkController = TextEditingController(text: _config!.kakaoQrLink);
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('결제 계좌 및 금액 설정'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                '상세 정보를 입력하면 스캔 시 송금 앱으로 연결되는 스마트 QR이 자동 생성됩니다.',
+                style: TextStyle(fontSize: 12, color: Colors.blueAccent),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: bankController,
+                decoration: const InputDecoration(labelText: '은행명 (예: 카카오뱅크)', border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: accController,
+                decoration: const InputDecoration(labelText: '계좌번호', border: OutlineInputBorder()),
+                keyboardType: TextInputType.number,
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: holderController,
+                decoration: const InputDecoration(labelText: '예금주', border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: amountController,
+                decoration: const InputDecoration(labelText: '촬영 금액 (기본: 500)', border: OutlineInputBorder()),
+                keyboardType: TextInputType.number,
+              ),
+              const SizedBox(height: 20),
+              const Divider(),
+              const SizedBox(height: 10),
+              const Text(
+                '(선택) 수동 송금 링크 (위 정보 대신 사용)',
+                style: TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: linkController,
+                decoration: const InputDecoration(
+                  hintText: 'https://qr.kakaobank.com/...',
+                  border: OutlineInputBorder(),
+                ),
+                maxLines: 1,
+              ),
+            ],
           ),
-          elevation: 4,
         ),
-        child: const Text(
-          '🎯 키오스크 모드 시작 (축제용)',
-          style: TextStyle(
-            fontSize: 20,
-            fontWeight: FontWeight.w900,
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('취소'),
           ),
-        ),
+          ElevatedButton(
+            onPressed: () async {
+              setState(() {
+                _config!.bankName = bankController.text.trim();
+                _config!.accountNumber = accController.text.trim();
+                _config!.accountHolder = holderController.text.trim();
+                _config!.paymentAmount = int.tryParse(amountController.text) ?? 500;
+                _config!.kakaoQrLink = linkController.text.trim();
+              });
+              await _config!.savePaymentInfoToPrefs();
+              await _config!.saveShowQrToPrefs(); // kakaoQrLink용
+              if (mounted) Navigator.pop(ctx);
+            },
+            child: const Text('저장'),
+          ),
+        ],
       ),
+    );
+  }
+
+  Widget _buildKioskStartButton({required bool enabled}) {
+    return Column(
+      children: [
+        SizedBox(
+          width: double.infinity,
+          height: 64,
+          child: ElevatedButton(
+            onPressed: enabled
+                ? () {
+                    Navigator.pushNamed(context, '/kiosk_landing');
+                  }
+                : null,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.black,
+              foregroundColor: Colors.white,
+              disabledBackgroundColor: Colors.grey[700],
+              disabledForegroundColor: Colors.grey[400],
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+              ),
+              elevation: 4,
+            ),
+            child: Text(
+              enabled ? '🎯 키오스크 모드 시작 (축제용)' : '⚠️ 프린터를 연결해주세요',
+              style: const TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.w900,
+              ),
+            ),
+          ),
+        ),
+        if (!enabled)
+          const Padding(
+            padding: EdgeInsets.only(top: 8),
+            child: Text(
+              '프린터 목록에서 사용하실 기기를 선택(연결)해야 시작할 수 있습니다.',
+              style: TextStyle(color: Colors.white70, fontSize: 13),
+            ),
+          ),
+      ],
     );
   }
 }
