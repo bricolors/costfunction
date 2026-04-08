@@ -57,6 +57,7 @@ import '../service/printer_service.dart';
 import '../service/fortune_service.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/services.dart' show rootBundle;
+import 'package:permission_handler/permission_handler.dart'; // [ADD] 권한 요청 패키지
 
 // -----------------------------------------------------------------------------
 // [NEW] 성능 최적화를 위한 최상위(Top-level) Isolate 작업물
@@ -186,15 +187,45 @@ class _CameraScreenState extends State<CameraScreen> {
     _initCamera();
     _recoverPrinter();
     _prepareResources();
+    _requestPermissions(); // [ADD] 권한 요청 (Android 13 대응)
     FortuneService.init(); // [NEW] 운세 이미지 리스트 빌드 (비동기지만 내부 가드 있음)
 
     // [ADD] MediaStore 초기화 (0.1.3 버전 필수)
+    MediaStore.appFolder = "ExamFortune";
     MediaStore.ensureInitialized();
 
     // 역할:
     // - 촬영화면 UI용 설정은 여기서 한 번 Future를 만들어 재사용합니다.
     // - 색상 설정 화면 저장 후 CameraScreen을 새로 push 하므로 최신값도 다시 반영됩니다.
     _uiConfigFuture = PrintConfig.loadFromPrefs();
+  }
+
+  /// [ADD] Android 13 이상 대응을 위한 런타임 권한 요청
+  Future<void> _requestPermissions() async {
+    try {
+      // Android 13(API 33) 이상에서는 권한 이름이 세분화되었습니다.
+      if (Platform.isAndroid) {
+        // device_info_plus를 사용하여 정확한 버전을 체크하면 좋지만,
+        // 일단 permission_handler의 로직대로 요청합니다.
+        
+        final Map<Permission, PermissionStatus> statuses = await [
+          Permission.camera,
+          Permission.photos,     // Android 13+ 사진 권한
+          Permission.storage,    // Android 12 이하 저장소 권한
+        ].request();
+
+        if (statuses[Permission.camera]?.isGranted != true) {
+          debugPrint('⚠️ [Permission] Camera permission denied');
+        }
+        // Android 13 이상이면 photos가, 이하면 storage가 중요합니다.
+        if (statuses[Permission.photos]?.isGranted != true && 
+            statuses[Permission.storage]?.isGranted != true) {
+          debugPrint('⚠️ [Permission] Storage/Photos permission denied');
+        }
+      }
+    } catch (e) {
+      debugPrint('⚠️ [Permission] Error requesting permissions: $e');
+    }
   }
 
   @override
@@ -961,6 +992,17 @@ class _CameraScreenState extends State<CameraScreen> {
     required String photoId,
   }) async {
     try {
+      // 0. 권한 확인 (이미 initState에서 요청했으나, 다시 한 번 확인)
+      if (Platform.isAndroid) {
+        final photosStatus = await Permission.photos.status;
+        final storageStatus = await Permission.storage.status;
+        
+        if (!photosStatus.isGranted && !storageStatus.isGranted) {
+          debugPrint('⚠️ [MediaStore] 저장 권한이 없습니다. 재요청 시도...');
+          await _requestPermissions();
+        }
+      }
+
       // 1. 임시 파일 생성
       final tempDir = await getTemporaryDirectory();
       final tempFile = File('${tempDir.path}/${prefix}_$photoId.jpg');
@@ -968,107 +1010,23 @@ class _CameraScreenState extends State<CameraScreen> {
 
       // 2. MediaStore를 사용하여 공용 스토리지(Pictures/ExamFortune)에 저장
       // Android 10 이상에서도 권한 문제 없이 갤러리에 즉시 반영됩니다.
-      await _mediaStore.saveFile(
+      final result = await _mediaStore.saveFile(
         tempFilePath: tempFile.path,
         dirType: DirType.photo,
         dirName: DirName.pictures,
-        relativePath: "ExamFortune",
+        relativePath: "ExamFortune", // 폴더명이 자동으로 Pictures/ExamFortune 이 됩니다.
       );
 
-      debugPrint('✅ 로컬 갤러리 저장 완료: ${prefix}_$photoId.jpg');
-    } catch (e) {
-      debugPrint('⚠️ 로컬 갤러리 저장 실패: $e');
-    }
-  }
-
-  /// [NEW] 갤러리 보관용 고화질 합성 이미지(Strip)를 생성합니다.
-  /// 프린터용(디더링)이 아닌, 컬러/그레이스케일 원본을 사용하여 '시험운세' 타이틀을 입힙니다.
-  Future<img.Image> _buildHighQualityComposite({
-    required img.Image photo,
-    required PrintConfig config,
-  }) async {
-    const int frameWidth = 576; // 출력용 동일 너비 (속도 최적화: 1200→576 축소)
-    
-    // 1. 상단 로고/텍스트 렌더링
-    final img.Image topBar = await _renderTextAsImage(
-      text: "Exam Fortune", // 전통 로고 대신 영문 타이틀
-      align: AlignmentOption.center,
-      maxWidth: frameWidth,
-      fontSize: 100,
-      fontWeight: FontWeight.w700,
-      textColor: const Color(0xFF000000),
-      transparentBackground: false,
-    );
-
-    // 2. 하단 '시험운세' 텍스트 렌더링
-    final img.Image bottomBar = await _renderTextAsImage(
-      text: "試 驗 運 勢 (시험운세)",
-      align: AlignmentOption.center,
-      maxWidth: frameWidth,
-      fontSize: 80,
-      fontWeight: FontWeight.w600,
-      textColor: const Color(0xFF000000),
-      transparentBackground: false,
-    );
-
-    // 3. 사진 리사이즈
-    final img.Image resizedPhoto = img.copyResize(photo, width: frameWidth);
-
-    img.Image? processedFortune;
-    if (config.useFortuneMode && _fortuneResult != null) {
-      try {
-        final ByteData data = await rootBundle.load(_fortuneResult!.imagePath);
-        final Uint8List bytes = data.buffer.asUint8List();
-        _cachedFortuneBytes = bytes; // [속도최적화] 프린트용으로 캐싱
-        img.Image? fortuneImg = img.decodeImage(bytes);
-
-        if (fortuneImg != null) {
-          img.Image resizedFortune = img.copyResize(
-            fortuneImg,
-            width: frameWidth,
-            interpolation: img.Interpolation.average,
-          );
-          
-          processedFortune = img.Image(width: frameWidth, height: resizedFortune.height, numChannels: 3);
-          img.fill(processedFortune, color: img.ColorRgba8(255, 255, 255, 255));
-          img.compositeImage(processedFortune, resizedFortune);
-        }
-      } catch (e) {
-        debugPrint('⚠️ 시험운세 이미지 로드 실패(HQ): $e');
+      if (result != null) {
+        debugPrint('✅ 로컬 갤러리 저장 완료: ${prefix}_$photoId.jpg');
+      } else {
+        debugPrint('⚠️ 로컬 갤러리 저장 실패 (result is null): ${prefix}_$photoId.jpg');
       }
+    } catch (e) {
+      debugPrint('⚠️ 로컬 갤러리 저장 중 예외 발생: $e');
     }
-
-    final int bottomH = (processedFortune != null) ? processedFortune.height : bottomBar.height;
-
-    // 4. 합치기
-    final int topMargin = 3; // 사용자 요청 3픽셀
-    final int totalHeight = topBar.height + topMargin + resizedPhoto.height + bottomH + 100; // 여백 추가
-    final img.Image composite = img.Image(width: frameWidth, height: totalHeight, numChannels: 3);
-    
-    // 확실하게 흰색 배경으로 채우기
-    for (final p in composite) {
-      p.r = 255;
-      p.g = 255;
-      p.b = 255;
-    }
-
-    int currentY = 50;
-    img.compositeImage(composite, topBar, dstY: currentY);
-    currentY += topBar.height;
-    currentY += topMargin;
-    
-    img.compositeImage(composite, resizedPhoto, dstY: currentY);
-    const int bottomMargin = 50;
-    currentY += bottomMargin;
-
-    if (processedFortune != null) {
-      img.compositeImage(composite, processedFortune, dstY: currentY);
-    } else {
-      img.compositeImage(composite, bottomBar, dstY: currentY);
-    }
-
-    return composite;
   }
+
 
   img.Image _decodeUpright(Uint8List jpegBytes) {
     final im = img.decodeImage(jpegBytes);
@@ -1461,25 +1419,12 @@ class _CameraScreenState extends State<CameraScreen> {
         '📐 CAPTURE raw=${rotatedIm.width}x${rotatedIm.height}  square=${squareIm.width}x${squareIm.height}',
       );
 
-      // 4) 로컬 저장(Raw 및 고화질 합성본)
+      // 4) 로컬 저장(원본 비율 중앙 정사각 크롭 - RAW)
       final String pid = DateTime.now().millisecondsSinceEpoch.toString();
       
-      // 4-1. 원본 저장 (RAW)
       await _saveLocally(
         jpegBytes: squareJpeg,
         prefix: "EF_RAW",
-        photoId: pid,
-      );
-
-      // 4-2. 고화질 합성 스트립 생성 및 저장 (STRIP)
-      final hqComposite = await _buildHighQualityComposite(
-        photo: squareIm,
-        config: config,
-      );
-      final Uint8List hqJpeg = Uint8List.fromList(img.encodeJpg(hqComposite, quality: 80));
-      await _saveLocally(
-        jpegBytes: hqJpeg,
-        prefix: "EF_STRIP",
         photoId: pid,
       );
 
