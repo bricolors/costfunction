@@ -1,0 +1,56 @@
+name: recement
+description: "A new Flutter project."
+publish_to: 'none'
+version: 0.1.0
+
+environment:
+  sdk: ^3.7.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # Firebase 관련
+  firebase_core: ^3.13.1
+  firebase_storage: ^12.4.6
+  cloud_firestore: ^5.6.11
+  firebase_auth: ^5.0.0
+  firebase_app_check: ^0.3.2+9
+  
+  # 카메라 및 저장
+  camera: ^0.10.5+5
+  image: ^4.0.17
+  image_picker: ^1.0.4
+  path_provider: ^2.1.3
+  permission_handler: ^11.0.1
+
+  # 프린터
+  flutter_thermal_printer: ^1.2.1+1
+  esc_pos_utils_plus: ^2.0.4
+  
+  # 유틸
+  intl: ^0.18.1
+  qr_flutter: ^4.1.0
+  shared_preferences: ^2.2.2
+  device_info_plus: ^10.1.0
+  media_store_plus: ^0.1.3
+  android_id : ^0.4.0
+  firebase_app_installations : '^0.3.2+9'
+  http: ^1.6.0
+
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/fortune/A/
+    - assets/fortune/Aplus/
+    - assets/fortune/B/
+    - assets/fortune/Bplus/
+    - assets/fortune/Cplus/
+    - assets/fortune/D/
+    - assets/fortune/F/
+    - assets/fortune/c/
