@@ -507,6 +507,45 @@ class _KioskPaymentScreenState extends State<KioskPaymentScreen> {
     });
   }
 
+  /// ✅ [NEW] 비상용 수동 승인 다이얼로그
+  Future<void> _showBypassDialog() async {
+    final controller = TextEditingController();
+    await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('비상용 수동 승인'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(hintText: '비밀번호를 입력하세요'),
+          obscureText: true,
+          keyboardType: TextInputType.number,
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('취소')),
+          ElevatedButton(
+            onPressed: () {
+              if (controller.text == '0306') {
+                Navigator.pop(ctx);
+                debugPrint('🚨 [EMERGENCY] 관리자 수동 승인으로 결제 단계를 건너뜁니다.');
+                _sessionSubscription?.cancel();
+                Navigator.pushReplacementNamed(
+                  context,
+                  '/camera',
+                  arguments: widget.cameras,
+                );
+              } else {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('비밀번호가 올바르지 않습니다.')),
+                );
+              }
+            },
+            child: const Text('확인'),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _startTimer() {
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (_secondsRemaining > 0) {
@@ -625,21 +664,24 @@ class _KioskPaymentScreenState extends State<KioskPaymentScreen> {
                     ),
                   ),
                 const SizedBox(height: 24),
-                // 카운트다운 타이머 UI
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const Icon(Icons.access_time, size: 20, color: Colors.redAccent),
-                    const SizedBox(width: 8),
-                    Text(
-                      '남은 시간: ${_formatTime(_secondsRemaining)}',
-                      style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.redAccent,
+                // 카운트다운 타이머 UI (롱클릭 시 비상 우회 다이얼로그)
+                GestureDetector(
+                  onLongPress: _showBypassDialog,
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Icon(Icons.access_time, size: 20, color: Colors.redAccent),
+                      const SizedBox(width: 8),
+                      Text(
+                        '남은 시간: ${_formatTime(_secondsRemaining)}',
+                        style: const TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.redAccent,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
                 const SizedBox(height: 24),
                 // QR 링크 정보 안내 (필요 시)
@@ -790,6 +832,40 @@ class _KioskPaymentConfirmScreenState extends State<KioskPaymentConfirmScreen> {
     }
   }
 
+  /// ✅ [NEW] 비상용 수동 승인 다이얼로그 (확인 화면용)
+  Future<void> _showBypassDialog() async {
+    final controller = TextEditingController();
+    await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('비상용 수동 승인'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(hintText: '비밀번호를 입력하세요'),
+          obscureText: true,
+          keyboardType: TextInputType.number,
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('취소')),
+          ElevatedButton(
+            onPressed: () {
+              if (controller.text == '0306') {
+                Navigator.pop(ctx);
+                debugPrint('🚨 [EMERGENCY] 관리자 수동 승인으로 결제 확인을 건너뜁니다.');
+                _handlePaymentSuccess();
+              } else {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('비밀번호가 올바르지 않습니다.')),
+                );
+              }
+            },
+            child: const Text('확인'),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _handlePaymentSuccess() {
     setState(() {
       _status = PaymentStatus.paid;
@@ -825,14 +901,21 @@ class _KioskPaymentConfirmScreenState extends State<KioskPaymentConfirmScreen> {
                   ),
                 ),
                 const SizedBox(height: 40),
-                const Text(
-                  '계좌 이체 내역을 확인하고 있습니다',
-                  style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 12),
-                const Text(
-                  '잠시만 기다려주세요...',
-                  style: TextStyle(color: Colors.black54, fontSize: 16),
+                GestureDetector(
+                  onLongPress: _showBypassDialog,
+                  child: Column(
+                    children: [
+                      const Text(
+                        '계좌 이체 내역을 확인하고 있습니다',
+                        style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 12),
+                      const Text(
+                        '잠시만 기다려주세요...',
+                        style: TextStyle(color: Colors.black54, fontSize: 16),
+                      ),
+                    ],
+                  ),
                 ),
               ] else if (_status == PaymentStatus.paid) ...[
                 const Icon(Icons.check_circle, color: Colors.green, size: 100),

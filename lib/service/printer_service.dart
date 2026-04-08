@@ -10,14 +10,15 @@ class PrinterService {
   final FlutterThermalPrinter _printerPlugin = FlutterThermalPrinter.instance;
   esc.CapabilityProfile? _cachedProfile;
 
-  /// 역할: 메인 이미지(180도 회전됨)와 QR, 또는 시연용 헤더를 조합하여 인쇄합니다.
+  /// 역할: 메인 이미지와 QR, 운세를 조합하여 인쇄합니다.
+  /// 안정성을 위해 [운세]와 [사진+QR]을 두 번에 나누어 전송하며 300ms의 대기 시간을 가집니다.
   Future<void> printUnifiedImage({
     required Printer printer,
     required img.Image image,
     String? qrUrl,
     bool showQr = false,
     img.Image? topBarOverride,
-    img.Image? fortuneImage, // [NEW] 분리된 하단 운세 이미지
+    img.Image? fortuneImage,
   }) async {
     _cachedProfile ??= await esc.CapabilityProfile.load();
     
@@ -26,43 +27,45 @@ class PrinterService {
       _cachedProfile!,
     );
 
-    // --- 1번 파트: QR + 시연헤더 + 메인 사진 ---
-    List<int> bytes1 = <int>[];
-    bytes1.addAll(_escLeftMarginCmd(0));
-
-    if (topBarOverride != null) {
+    // --- 1. 운세 결과 (첫 번째 전송 - 출력물 하단) ---
+    if (fortuneImage != null) {
+      List<int> bytes1 = <int>[];
+      bytes1.addAll(_escLeftMarginCmd(0));
       bytes1.addAll(_escAlignCmd(AlignmentOption.center));
-      bytes1.addAll(generator.imageRaster(topBarOverride));
-      bytes1.addAll(generator.feed(1));
+      bytes1.addAll(generator.imageRaster(fortuneImage));
+      // bytes1.addAll(generator.feed(1)); // 이미지가 끝나자마자 바로 커팅 시도
+      bytes1.addAll(generator.cut()); 
+      
+      await _printerPlugin.printData(printer, bytes1);
+      
+      // 전송 안정성을 위한 최소한의 대기 (300ms -> 100ms로 단축)
+      await Future.delayed(const Duration(milliseconds: 100));
     }
+
+    // --- 2. 메인 사진 + QR/로고 (두 번째 전송 - 출력물 상단) ---
+    List<int> bytes2 = <int>[];
+    bytes2.addAll(_escLeftMarginCmd(0));
+
+    // 혹시 몰라 상단 헤더 지원도 복구해둡니다.
+    if (topBarOverride != null) {
+      bytes2.addAll(_escAlignCmd(AlignmentOption.center));
+      bytes2.addAll(generator.imageRaster(topBarOverride));
+      bytes2.addAll(generator.feed(1));
+    }
+
+    bytes2.addAll(_escAlignCmd(AlignmentOption.center));
+    bytes2.addAll(generator.imageRaster(image));
 
     if (showQr && qrUrl != null) {
-      bytes1.addAll(_escAlignCmd(AlignmentOption.center));
-      bytes1.addAll(generator.qrcode(qrUrl));
-      bytes1.addAll(generator.feed(1));
-    }
-
-    bytes1.addAll(_escAlignCmd(AlignmentOption.center));
-    bytes1.addAll(generator.imageRaster(image));
-    bytes1.addAll(generator.feed(1));
-    bytes1.addAll(generator.cut()); // 사진 인쇄 후 1차 커팅
-
-    await _printerPlugin.printData(printer, bytes1);
-
-    // --- 2번 파트: 운세 결과 (있는 경우에만 따로 출력) ---
-    if (fortuneImage != null) {
-      // 짧은 대기 (프린터 전송 버퍼 고려)
-      await Future.delayed(const Duration(milliseconds: 300));
-
-      List<int> bytes2 = <int>[];
-      bytes2.addAll(_escLeftMarginCmd(0));
+      bytes2.addAll(generator.feed(1)); // 사진과의 간격
       bytes2.addAll(_escAlignCmd(AlignmentOption.center));
-      bytes2.addAll(generator.imageRaster(fortuneImage));
-      bytes2.addAll(generator.feed(2));
-      bytes2.addAll(generator.cut()); // 운세 인쇄 후 2차 커팅
-
-      await _printerPlugin.printData(printer, bytes2);
+      bytes2.addAll(generator.qrcode(qrUrl));
     }
+
+    bytes2.addAll(generator.feed(1)); 
+    bytes2.addAll(generator.cut());
+
+    await _printerPlugin.printData(printer, bytes2);
   }
 
   // --- ESC/POS 로우 커맨드 유틸 ---

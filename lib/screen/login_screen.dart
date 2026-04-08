@@ -124,6 +124,45 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
+  /// ✅ [NEW] 라이선스 인증 비상 우회 (Firestore 장애 대응)
+  Future<void> _showBypassDialog() async {
+    final controller = TextEditingController();
+    await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('라이선스 비상 우회'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(hintText: '비밀번호를 입력하세요'),
+          obscureText: true,
+          keyboardType: TextInputType.number,
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('취소')),
+          ElevatedButton(
+            onPressed: () async {
+              if (controller.text == '0306') {
+                Navigator.pop(ctx);
+                debugPrint('🚨 [EMERGENCY] 라이선스 인증을 수동으로 우회합니다.');
+                
+                final prefs = await SharedPreferences.getInstance();
+                await prefs.setBool('isLoggedIn', true);
+                if (mounted) {
+                  Navigator.of(context).pushNamedAndRemoveUntil('/printer', (route) => false);
+                }
+              } else {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('비밀번호가 올바르지 않습니다.')),
+                );
+              }
+            },
+            child: const Text('확인'),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _showError(String msg) {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
@@ -137,7 +176,10 @@ class _LoginScreenState extends State<LoginScreen> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Text("라이선스 키 입력", style: TextStyle(fontSize: 24)),
+            GestureDetector(
+              onLongPress: _showBypassDialog,
+              child: const Text("라이선스 키 입력", style: TextStyle(fontSize: 24)),
+            ),
             const SizedBox(height: 24),
             TextField(
               controller: _licenseKeyController,

@@ -41,46 +41,46 @@ class DefaultFirebaseOptions {
   }
 
   static const FirebaseOptions web = FirebaseOptions(
-    apiKey: 'AIzaSyDn9Kvn3jCeSIO1f1WRov2Rg2Xp7qtTGqc',
-    appId: '1:368512031610:web:1e5f8a8b299d057505cb0', // 임시보정
-    messagingSenderId: '368512031610',
-    projectId: 'cashclass-c3727',
-    authDomain: 'cashclass-c3727.firebaseapp.com',
-    storageBucket: 'cashclass-c3727.firebasestorage.app',
+    apiKey: 'AIzaSyBkt-05y9P7pVWddxe1a48Db8JClmlbHC0',
+    appId: '1:608254157545:web:unknown', // 신규 프로젝트 web appId 필요 시 추가
+    messagingSenderId: '608254157545',
+    projectId: 'cashclass-2cb41',
+    authDomain: 'cashclass-2cb41.firebaseapp.com',
+    storageBucket: 'cashclass-2cb41.firebasestorage.app',
   );
 
   static const FirebaseOptions android = FirebaseOptions(
-    apiKey: 'AIzaSyDn9Kvn3jCeSIO1f1WRov2Rg2Xp7qtTGqc',
-    appId: '1:368512031610:android:fed489ccaacbbf15ee94c3',
-    messagingSenderId: '368512031610',
-    projectId: 'cashclass-c3727',
-    storageBucket: 'cashclass-c3727.firebasestorage.app',
+    apiKey: 'AIzaSyBkt-05y9P7pVWddxe1a48Db8JClmlbHC0',
+    appId: '1:608254157545:android:0f65bab9fb901695c44678',
+    messagingSenderId: '608254157545',
+    projectId: 'cashclass-2cb41',
+    storageBucket: 'cashclass-2cb41.firebasestorage.app',
   );
 
   static const FirebaseOptions ios = FirebaseOptions(
-    apiKey: 'AIzaSyDn9Kvn3jCeSIO1f1WRov2Rg2Xp7qtTGqc',
-    appId: '1:368512031610:ios:bf125b5cbc3e788d505cb0', // 임시보정
-    messagingSenderId: '368512031610',
-    projectId: 'cashclass-c3727',
-    storageBucket: 'cashclass-c3727.firebasestorage.app',
+    apiKey: 'AIzaSyBkt-05y9P7pVWddxe1a48Db8JClmlbHC0',
+    appId: '1:608254157545:ios:unknown', // 신규 프로젝트 ios appId 필요 시 추가
+    messagingSenderId: '608254157545',
+    projectId: 'cashclass-2cb41',
+    storageBucket: 'cashclass-2cb41.firebasestorage.app',
     iosBundleId: 'com.example.client',
   );
 
   static const FirebaseOptions macos = FirebaseOptions(
-    apiKey: 'AIzaSyDn9Kvn3jCeSIO1f1WRov2Rg2Xp7qtTGqc',
-    appId: '1:368512031610:ios:bf125b5cbc3e788d505cb0', // 임시보정
-    messagingSenderId: '368512031610',
-    projectId: 'cashclass-c3727',
-    storageBucket: 'cashclass-c3727.firebasestorage.app',
+    apiKey: 'AIzaSyBkt-05y9P7pVWddxe1a48Db8JClmlbHC0',
+    appId: '1:608254157545:ios:unknown', // 신규 프로젝트 macos appId 필요 시 추가
+    messagingSenderId: '608254157545',
+    projectId: 'cashclass-2cb41',
+    storageBucket: 'cashclass-2cb41.firebasestorage.app',
     iosBundleId: 'com.example.client',
   );
 
   static const FirebaseOptions windows = FirebaseOptions(
-    apiKey: 'AIzaSyDn9Kvn3jCeSIO1f1WRov2Rg2Xp7qtTGqc',
-    appId: '1:368512031610:web:1e5f8a8b299d057505cb0', // 임시보정
-    messagingSenderId: '368512031610',
-    projectId: 'cashclass-c3727',
-    authDomain: 'cashclass-c3727.firebaseapp.com',
-    storageBucket: 'cashclass-c3727.firebasestorage.app',
+    apiKey: 'AIzaSyBkt-05y9P7pVWddxe1a48Db8JClmlbHC0',
+    appId: '1:608254157545:web:unknown', // 신규 프로젝트 windows appId 필요 시 추가
+    messagingSenderId: '608254157545',
+    projectId: 'cashclass-2cb41',
+    authDomain: 'cashclass-2cb41.firebaseapp.com',
+    storageBucket: 'cashclass-2cb41.firebasestorage.app',
   );
 }
